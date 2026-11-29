@@ -1,27 +1,39 @@
 # XboxRuntime XDVDFS read-only media bridge
 
-This is the first kernel-mode component for the Windows XDVDFS work.
+Prototype WDM x64 control driver plus a small user-mode sector-read client.
 
-## What it does
+## Components
 
-- Creates the secured control device \\\\.\\XboxXdvdfsReader.
-- Exposes IOCTL_XDVDFS_READ_SECTORS.
-- Reads 2048-byte logical sectors from the first optical device (\\Device\\CdRom0).
-- Rejects zero-length and oversized requests.
-- Has no write IOCTL and never formats or writes to a disc.
+- `XboxXdvdfsReader.sys`: creates the secured control device `\\\\.\\XboxXdvdfsReader`.
+- `sector_read_tool.cpp`: requests bounded sector reads and saves the returned bytes to a file.
+- Shared IOCTL contract is currently documented in `xdvdfs_reader.h` and duplicated in the client to avoid pulling kernel headers into a user-mode build.
 
-## What it does not do
+## Scope and limitations
 
-This is **not yet a Windows filesystem driver**. It does not register an NT filesystem, create a drive letter, enumerate XDVDFS directories, or make Explorer browse an Xbox disc. The existing XboxRuntime XDVDFS parser is still a user-mode component. The next layer must connect that parser to this read-only sector interface, preferably through a filesystem framework such as WinFsp. WinFsp's kernel driver supplies the filesystem mount interface; this project does not pretend that a sector bridge is a complete filesystem.
+This is **not a mounted filesystem**. It does not register an NT filesystem, create a drive letter, enumerate XDVDFS directories, or make Explorer browse Xbox media. The existing XDVDFS parser is user-mode code and still needs a filesystem adapter (e.g. a WinFsp-based mount service).
 
-It also does not create XDVDFS images. Image construction and optical-disc burning are separate user-mode tooling tasks. DVD-R media cannot be formatted or erased.
+The bridge is an experimental read-only sector interface targeting `\\Device\\CdRom0`. It has no write IOCTL and cannot format or burn media. It currently assumes 2048-byte sectors and has not been verified against a physical Xbox disc. Optical-device raw/cooked read semantics, sector bounds, media changes, cancellation, and device selection require testing and refinement before use.
 
 ## Build
 
-Build the x64 WDM driver with Visual Studio and the Windows 10/11 WDK. Link Wdmsec.lib for IoCreateDeviceSecure. No prebuilt or fake SYS binary is committed.
+Build the x64 WDM driver with Visual Studio and the Windows 10/11 WDK, linking `Wdmsec.lib`. No prebuilt or fake SYS binary is committed. Driver compilation has not been verified in this repository session.
 
-## Installation and safety
+Build the client from a Visual Studio Developer Command Prompt:
 
-A kernel driver must be correctly signed for normal Windows loading. Do not disable Secure Boot or Windows security protections to load an unsigned test driver. Use a disposable test VM with test-signing configured by its administrator, or install a properly signed package.
+```bat
+cl /EHsc /W4 drivers\\xdvdfs_reader\\sector_read_tool.cpp
+```
 
-The current prototype reads only from \\Device\\CdRom0. It is not production-ready until physical-drive selection, media-change handling, capacity checks, cancellation, and a complete user-mode client are implemented and tested.
+## Client usage
+
+Only after a properly signed, administrator-installed driver is present and running:
+
+```bat
+sector_read_tool.exe 0 1 sector0.bin
+```
+
+Reads one sector starting at logical sector 0 and writes 2048 bytes. The client caps requests to 512 sectors (1 MiB). It is a diagnostic tool, not an XDVDFS image builder or burner.
+
+## Safety
+
+A kernel driver must be properly signed for normal loading. Do not disable Secure Boot or Windows security protections to load an unsigned test driver. Use a disposable test VM with test-signing configured by an administrator, or install a properly signed package.
