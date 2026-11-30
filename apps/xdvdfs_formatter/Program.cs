@@ -16,9 +16,9 @@ internal sealed class FormatterForm : Form
 {
     private readonly TextBox sourceBox = new() { Dock = DockStyle.Fill };
     private readonly TextBox outputBox = new() { Dock = DockStyle.Fill };
-    private readonly TextBox logBox = new() { Dock = Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
+    private readonly TextBox logBox = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
     private readonly Button buildButton = new() { Text = "Build XDVDFS Image", AutoSize = true };
-    private readonly ProgressBar progress = new() { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, Visible = false };
+    private readonly ProgressBar progress = new() { Width = 180, Style = ProgressBarStyle.Marquee, Visible = false };
 
     public FormatterForm()
     {
