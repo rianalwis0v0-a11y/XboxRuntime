@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Diagnostics;\nusing System.Drawing;\nusing System.Windows.Forms;
 
 namespace XboxRuntime.XdvdfsFormatter;
 
@@ -140,7 +140,7 @@ internal sealed class FormatterForm : Form
             psi.ArgumentList.Add(outputFull);
 
             using var process = new Process { StartInfo = psi };
-            process.OutputDataReceived += (_, e) => { if (e.Data is not null) BeginInvoke(() => AppendLog(e.Data)); };
+            process.OutputDataReceived += (_, e) => { if (e.Data is not null) BeginInvoke(new Action(() => AppendLog(e.Data))); };
             process.ErrorDataReceived += (_, e) => { if (e.Data is not null) BeginInvoke(() => AppendLog(e.Data)); };
             process.Start();
             process.BeginOutputReadLine();
