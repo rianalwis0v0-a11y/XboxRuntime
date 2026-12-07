@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <cstdint>
+#include <atomic>
 #include <climits>
 #include <cstring>
 #include <mutex>
@@ -54,9 +55,9 @@ uint32_t StoreSocket(SOCKET socket) {
     closesocket(socket);
     return 0;
 }
-// Insignia's documented primary DNS resolver. Query it directly so an ISP
-// DNS proxy cannot silently return the retired Xbox Live addresses.
-constexpr const char* kInsigniaDnsIPv4 = "46.101.64.175";
+// The dashboard/network-settings bridge supplies the configured DNS server.
+// Zero means no dashboard override is active and the host resolver is used.
+std::atomic<uint32_t> g_configuredDnsServer{0};
 volatile LONG g_dnsQueryId = 0;
 
 bool SkipDnsName(const uint8_t* packet, size_t length, size_t& offset) {
@@ -76,7 +77,7 @@ bool SkipDnsName(const uint8_t* packet, size_t length, size_t& offset) {
     return false;
 }
 
-bool QueryInsigniaDnsA(const char* hostname, uint32_t& addressNetworkOrder) {
+bool QueryConfiguredDnsA(const char* hostname, uint32_t dnsServerNetworkOrder, uint32_t& addressNetworkOrder) {
     if (!hostname || !*hostname) return false;
     uint8_t query[512]{};
     const uint16_t id = static_cast<uint16_t>(InterlockedIncrement(&g_dnsQueryId) ^
@@ -111,7 +112,7 @@ bool QueryInsigniaDnsA(const char* hostname, uint32_t& addressNetworkOrder) {
     sockaddr_in server{};
     server.sin_family = AF_INET;
     server.sin_port = htons(53);
-    InetPtonA(AF_INET, kInsigniaDnsIPv4, &server.sin_addr);
+    server.sin_addr.s_addr = dnsServerNetworkOrder;
     const int sent = sendto(dns, reinterpret_cast<const char*>(query),
         static_cast<int>(out), 0, reinterpret_cast<sockaddr*>(&server), sizeof(server));
     uint8_t response[2048]{};
@@ -160,17 +161,21 @@ bool Resolve(const char* hostname, uint16_t port, int type, sockaddr_in& address
     const bool fullyQualified = strchr(hostname, '.') != nullptr;
     const bool localName = _stricmp(hostname, "localhost") == 0 ||
         (hostnameLength >= 6 && _stricmp(hostname + hostnameLength - 6, ".local") == 0);
-    uint32_t insigniaAddress = 0;
-    if (fullyQualified && !localName && QueryInsigniaDnsA(hostname, insigniaAddress)) {
+    const uint32_t configuredDnsServer = g_configuredDnsServer.load(std::memory_order_acquire);
+    if (fullyQualified && !localName && configuredDnsServer != 0) {
+        uint32_t resolvedAddress = 0;
+        // An explicit dashboard DNS setting is authoritative. Do not silently
+        // route title DNS to a second hard-coded resolver or another host DNS.
+        if (!QueryConfiguredDnsA(hostname, configuredDnsServer, resolvedAddress))
+            return false;
         address = {};
         address.sin_family = AF_INET;
-        address.sin_addr.s_addr = insigniaAddress;
+        address.sin_addr.s_addr = resolvedAddress;
         address.sin_port = htons(port);
         return true;
     }
 
-    // Preserve normal Internet access if Insignia has no matching zone or is
-    // temporarily unreachable; the operating system resolver is the fallback.
+    // With no dashboard DNS override, use the host's configured resolver.
     ADDRINFOA hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = type;
@@ -182,6 +187,23 @@ bool Resolve(const char* hostname, uint16_t port, int type, sockaddr_in& address
     freeaddrinfo(result);
     return true;
 }
+}
+
+extern "C" int __cdecl XboxNetSetConfiguredDnsServer(uint32_t addressNetworkOrder) {
+    if (addressNetworkOrder != 0) {
+        const uint32_t hostAddress = ntohl(addressNetworkOrder);
+        if (hostAddress == INADDR_BROADCAST ||
+            (hostAddress >= 0xE0000000u && hostAddress <= 0xEFFFFFFFu)) {
+            WSASetLastError(WSAEINVAL);
+            return -1;
+        }
+    }
+    g_configuredDnsServer.store(addressNetworkOrder, std::memory_order_release);
+    return 0;
+}
+
+extern "C" uint32_t __cdecl XboxNetGetConfiguredDnsServer() {
+    return g_configuredDnsServer.load(std::memory_order_acquire);
 }
 
 extern "C" int __cdecl XboxNetStartup() {
