@@ -6,6 +6,9 @@
 // raw Winsock SOCKET values. All functions use the x86 guest calling ABI.
 extern "C" {
 int __cdecl XboxNetStartup();
+// IPv4 address is network byte order; zero clears the dashboard override.
+int __cdecl XboxNetSetConfiguredDnsServer(uint32_t addressNetworkOrder);
+uint32_t __cdecl XboxNetGetConfiguredDnsServer();
 void __cdecl XboxNetCleanup();
 int32_t __cdecl XboxNetResolveIPv4(const char* hostname, uint32_t* addressNetworkOrder);
 uint32_t __cdecl XboxNetSocketCreate(int type); // 1 = stream/TCP, 2 = datagram/UDP
