@@ -13,6 +13,19 @@ int main() {
     params.cfgSockMaxSockets = 4;
     if (XNetStartup(&params) != 0) return 1;
 
+    // Dashboard DNS is a single configured resolver, not an implicit Insignia
+    // override. Check network-byte-order storage and invalid destination rules.
+    const uint32_t dashboardDns = htonl(0xC0A80801u); // 192.168.8.1
+    if (XboxNetSetConfiguredDnsServer(dashboardDns) != 0 ||
+        XboxNetGetConfiguredDnsServer() != dashboardDns ||
+        XboxNetSetConfiguredDnsServer(htonl(0xE0000001u)) == 0 ||
+        XboxNetGetConfiguredDnsServer() != dashboardDns ||
+        XboxNetSetConfiguredDnsServer(0) != 0 ||
+        XboxNetGetConfiguredDnsServer() != 0) {
+        XNetCleanup();
+        return 47;
+    }
+
     // XOnline ABI and asynchronous task lifecycle. No remote verifier is
     // configured, so the task must finish with a fail-closed service error.
     static_assert(sizeof(XONLINE_USER) == 112, "original Xbox XONLINE_USER ABI");
