@@ -7,7 +7,7 @@ has been independently verified against every title.
 | API area | Current state | Evidence / limitation |
 |---|---|---|
 | Winsock lifecycle | Implemented | Reference-counted WSAStartup/WSACleanup wrapper and transport startup. |
-| IPv4 resolver | Partial | Insignia-first DNS A lookup for fully-qualified names, then OS resolver fallback. Not yet configurable. |
+| IPv4 resolver | Partial | `XboxNetSetConfiguredDnsServer` accepts the dashboard-configured IPv4 DNS server; fully-qualified title lookups use that server exclusively. With no override, the host resolver is used. The dashboard settings provider is not yet wired to the setter. |
 | TCP sockets | Initial implementation | Create, bind, connect, listen, accept, send, receive, shutdown, name queries, options, timeout and nonblocking helpers. |
 | UDP sockets | Initial implementation | Create, bind, sendto, recvfrom and socket options. |
 | XSocket handles | Implemented token model | Guest-visible handles are 32-bit tokens, not native host SOCKET values. |
@@ -24,7 +24,7 @@ has been independently verified against every title.
 
 ## Next implementation order
 
-1. Get the x86 Windows smoke target green in CI.
+1. Wire the dashboard/network-settings provider to `XboxNetSetConfiguredDnsServer` before XNet startup, then add a local authoritative DNS fixture test.
 2. Compare public declarations and structure layouts against pinned XDK/NXDK
    headers, recording source revisions and correcting any mismatch.
 3. Add error-path tests for invalid socket tokens, stale handles, invalid
