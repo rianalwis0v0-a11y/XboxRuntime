@@ -265,7 +265,10 @@ extern "C" int WINAPI XNetQosListen(const XNKID* keyId, const BYTE* data,
         return 0;
     }
 
-    const UINT maxDataBytes = static_cast<UINT>(g_startupParams.cfgQosDataLimitDiv4) * 4u;
+    // Xbox's zero-initialized startup configuration selects the 256-byte default.
+    const UINT maxDataBytes = g_startupParams.cfgQosDataLimitDiv4
+        ? static_cast<UINT>(g_startupParams.cfgQosDataLimitDiv4) * 4u
+        : 256u;
     if ((flags & XNET_QOS_LISTEN_SET_DATA) && dataSize > maxDataBytes)
         return SocketFailure(WSAEMSGSIZE);
     if ((flags & XNET_QOS_LISTEN_SET_BITSPERSEC) && !bitsPerSecond)
