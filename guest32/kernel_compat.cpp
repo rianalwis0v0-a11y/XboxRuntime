@@ -586,9 +586,12 @@ std::wstring TranslateXboxPath(const GuestUnicodeString* name){
     if(!name||!name->Buffer||!name->Length)return {};
     std::wstring p(name->Buffer,name->Length/sizeof(wchar_t));
     const std::wstring cd=L"\\Device\\Cdrom0";
+    const std::wstring titlePartition=L"\\Device\\Harddisk0\\Partition1";
     const std::wstring systemPartition=L"\\Device\\Harddisk0\\Partition2";
     if(p.rfind(cd,0)==0 && !g_titleDirectory.empty())
         p=g_titleDirectory+p.substr(cd.size());
+    else if(p.rfind(titlePartition,0)==0 && !g_titleDirectory.empty())
+        p=g_titleDirectory+p.substr(titlePartition.size());
     else if(p.rfind(systemPartition,0)==0 && !g_dashboardDirectory.empty())
         p=g_dashboardDirectory+p.substr(systemPartition.size());
     else if(p.rfind(L"\\??\\",0)==0)
