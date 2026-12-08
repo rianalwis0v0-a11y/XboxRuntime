@@ -8,6 +8,8 @@
 #include "main.h"
 
 #include <string>
+#include <algorithm>
+#include <cwchar>
 #include <vector>
 
 namespace XboxRuntime
