@@ -68,7 +68,9 @@ DWORD WINAPI ServerMain(void* raw) {
                  0, 4, nullptr, 0, 0, nullptr, 0) &&
         Exchange(pipe, 4, XboxGpuRpcSubmitMethod, 3, 0x180, 0xDEADBEEFu,
                  0, nullptr, 0, 0, nullptr, 0) &&
-        Exchange(pipe, 5, XboxGpuRpcSubmitDmaPushBuffer, 2, 0x1234, 0x40, 0x80,\n                 nullptr, 0, (uint64_t(7) << 32) | 0x80u, nullptr, 0) &&\n        Exchange(pipe, 6, XboxGpuRpcFlush, 0, 0, 0, 0,
+        Exchange(pipe, 5, XboxGpuRpcSubmitDmaPushBuffer, 2, 0x1234, 0x40, 0x80,
+                 nullptr, 0, (uint64_t(7) << 32) | 0x80u, nullptr, 0) &&
+        Exchange(pipe, 6, XboxGpuRpcFlush, 0, 0, 0, 0,
                  nullptr, 0, 0, nullptr, 0) &&
         Exchange(pipe, 7, XboxGpuRpcReadVram, 0x200, sizeof(readData), 0, 0,
                  nullptr, 0, sizeof(readData), readData, sizeof(readData)) &&
