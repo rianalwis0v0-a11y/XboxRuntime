@@ -17,6 +17,18 @@ int main() {
     assert(info.constant_mask[2] == 0u);
     assert(info.uses_relative_constants == 0u);
 
+    // Mux 0 is reserved/invalid; only mux 3 selects a constant register.
+    const std::uint32_t invalidSourceMux[4] = {
+        0u, (1u << 21), 0u, 1u
+    };
+    assert(XboxNV2A_ValidateVertexProgram(invalidSourceMux, 1u, &info) == 4);
+
+    const std::uint32_t constantSource[4] = {
+        0u, (1u << 21), (3u << 26), 1u
+    };
+    assert(XboxNV2A_ValidateVertexProgram(constantSource, 1u, &info) == 0);
+    assert((info.constant_mask[0] & 1u) != 0u);
+
     // Missing END must not be accepted as an executable shader.
     const std::uint32_t unterminated[4] = {0u, 0u, 0u, 0u};
     assert(XboxNV2A_ValidateVertexProgram(unterminated, 1u, &info) == 9);
