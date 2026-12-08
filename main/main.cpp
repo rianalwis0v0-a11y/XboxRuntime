@@ -240,7 +240,23 @@ namespace XboxRuntime
                     (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
                 {
                     dashboardPath = candidate;
-                    Log(L"Found dashboard.xbe on a mounted drive.");
+                    const size_t separator = candidate.find_last_of(L"\\\\/");
+                    if (separator != std::wstring::npos)
+                    {
+                        std::wstring dashboardRoot = candidate.substr(0, separator);
+                        if (dashboardRoot.size() == 2 && dashboardRoot[1] == L':')
+                            dashboardRoot += L"\\";
+                        SetEnvironmentVariableW(L"XBOX_RUNTIME_DASHBOARD_ROOT", dashboardRoot.c_str());
+                        if (GetEnvironmentVariableW(L"XBOX_RUNTIME_DISC_CACHE_ROOT", nullptr, 0) == 0)
+                        {
+                            std::wstring cacheRoot = dashboardRoot;
+                            if (!cacheRoot.empty() && cacheRoot.back() != L'\\')
+                                cacheRoot += L"\\";
+                            cacheRoot += L"_XboxRuntimeDiscCache";
+                            SetEnvironmentVariableW(L"XBOX_RUNTIME_DISC_CACHE_ROOT", cacheRoot.c_str());
+                        }
+                    }
+                    Log(L"Found dashboard.xbe on an internal fixed drive.");
                     return true;
                 }
             }
