@@ -94,24 +94,6 @@ bool ReadVirtualWideString(const std::uint8_t* file, std::size_t fileSize,
     return false;
 }
 
-bool ReadVirtualCString(const std::uint8_t* file, std::size_t fileSize,
-                       const Image& image, std::uint32_t address,
-                       std::size_t maximumLength) noexcept {
-    if (address == 0 || maximumLength == 0) return false;
-    for (std::size_t i = 0; i < maximumLength; ++i) {
-        const std::uint64_t current =
-            static_cast<std::uint64_t>(address) + i;
-        if (current > (std::numeric_limits<std::uint32_t>::max)())
-            return false;
-        std::uint8_t value = 0;
-        if (!ReadVirtualByte(file, fileSize, image,
-                             static_cast<std::uint32_t>(current), &value))
-            return false;
-        if (value == 0) return i != 0;
-    }
-    return false;
-}
-
 bool VaRangeToFile(std::uint32_t address, std::uint32_t base,
                    std::uint32_t headerSize, std::size_t length,
                    std::size_t fileSize, std::size_t* offset) noexcept {
