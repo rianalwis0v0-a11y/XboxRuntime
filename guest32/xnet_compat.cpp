@@ -247,20 +247,20 @@ extern "C" int WINAPI XNetQosListen(const XNKID* keyId, const BYTE* data,
     constexpr DWORD allowedFlags = XNET_QOS_LISTEN_ENABLE |
         XNET_QOS_LISTEN_DISABLE | XNET_QOS_LISTEN_SET_DATA |
         XNET_QOS_LISTEN_SET_BITSPERSEC | XNET_QOS_LISTEN_RELEASE;
-    if (!keyId || (!data && dataSize)) return SocketFailure(WSAEFAULT);
+    if (!keyId || (!data && dataSize)) return XNetFailure(WSAEFAULT);
     if (!flags || (flags & ~allowedFlags) ||
         ((flags & XNET_QOS_LISTEN_ENABLE) && (flags & XNET_QOS_LISTEN_DISABLE)) ||
         ((flags & XNET_QOS_LISTEN_RELEASE) && flags != XNET_QOS_LISTEN_RELEASE))
-        return SocketFailure(WSAEINVAL);
+        return XNetFailure(WSAEINVAL);
 
     std::lock_guard<std::mutex> lock(g_xnetMutex);
-    if (!g_xnetUsers) return SocketFailure(WSANOTINITIALISED);
+    if (!g_xnetUsers) return XNetFailure(WSANOTINITIALISED);
     if (FindRegisteredKey(*keyId) == g_registeredKeys.end())
-        return SocketFailure(WSAEINVAL);
+        return XNetFailure(WSAEINVAL);
 
     auto listener = FindQosListener(*keyId);
     if (flags == XNET_QOS_LISTEN_RELEASE) {
-        if (listener == g_qosListeners.end()) return SocketFailure(WSAEINVAL);
+        if (listener == g_qosListeners.end()) return XNetFailure(WSAEINVAL);
         g_qosListeners.erase(listener);
         return 0;
     }
@@ -270,13 +270,13 @@ extern "C" int WINAPI XNetQosListen(const XNKID* keyId, const BYTE* data,
         ? static_cast<UINT>(g_startupParams.cfgQosDataLimitDiv4) * 4u
         : 256u;
     if ((flags & XNET_QOS_LISTEN_SET_DATA) && dataSize > maxDataBytes)
-        return SocketFailure(WSAEMSGSIZE);
+        return XNetFailure(WSAEMSGSIZE);
     if ((flags & XNET_QOS_LISTEN_SET_BITSPERSEC) && !bitsPerSecond)
-        return SocketFailure(WSAEINVAL);
+        return XNetFailure(WSAEINVAL);
 
     if (listener == g_qosListeners.end()) {
         if (!(flags & XNET_QOS_LISTEN_ENABLE))
-            return SocketFailure(WSAEINVAL);
+            return XNetFailure(WSAEINVAL);
         try {
             QosListener entry{};
             entry.id = *keyId;
@@ -284,7 +284,7 @@ extern "C" int WINAPI XNetQosListen(const XNKID* keyId, const BYTE* data,
             g_qosListeners.push_back(std::move(entry));
             listener = std::prev(g_qosListeners.end());
         } catch (...) {
-            return SocketFailure(WSAENOBUFS);
+            return XNetFailure(WSAENOBUFS);
         }
     }
 
@@ -293,7 +293,7 @@ extern "C" int WINAPI XNetQosListen(const XNKID* keyId, const BYTE* data,
             if (dataSize) listener->data.assign(data, data + dataSize);
             else listener->data.clear();
         } catch (...) {
-            return SocketFailure(WSAENOBUFS);
+            return XNetFailure(WSAENOBUFS);
         }
     }
     if (flags & XNET_QOS_LISTEN_SET_BITSPERSEC)
@@ -311,37 +311,37 @@ extern "C" int WINAPI XNetQosLookup(UINT countXnAddr,
     (void)countXnAddr; (void)xnAddrs; (void)keyIds; (void)keys;
     (void)countInAddr; (void)inAddrs; (void)serviceIds; (void)probes;
     (void)bitsPerSecond; (void)flags; (void)eventHandle;
-    if (!result) return SocketFailure(WSAEFAULT);
+    if (!result) return XNetFailure(WSAEFAULT);
     *result = nullptr;
-    return SocketFailure(WSAEOPNOTSUPP);
+    return XNetFailure(WSAEOPNOTSUPP);
 }
 
 extern "C" int WINAPI XNetQosServiceLookup(DWORD flags,
     WSAEVENT eventHandle, XNQOS** result) {
     (void)flags; (void)eventHandle;
-    if (!result) return SocketFailure(WSAEFAULT);
+    if (!result) return XNetFailure(WSAEFAULT);
     *result = nullptr;
-    return SocketFailure(WSAEOPNOTSUPP);
+    return XNetFailure(WSAEOPNOTSUPP);
 }
 
 extern "C" int WINAPI XNetQosRelease(XNQOS* result) {
-    if (!result) return SocketFailure(WSAEFAULT);
+    if (!result) return XNetFailure(WSAEFAULT);
     // No current QoS operation allocates XNQOS results; never free memory that
     // may belong to a title or another subsystem.
-    return SocketFailure(WSAEOPNOTSUPP);
+    return XNetFailure(WSAEOPNOTSUPP);
 }
 
 extern "C" int WINAPI XNetQosGetListenStats(const XNKID* keyId,
     XNQOSLISTENSTATS* stats) {
-    if (!keyId || !stats) return SocketFailure(WSAEFAULT);
+    if (!keyId || !stats) return XNetFailure(WSAEFAULT);
     std::lock_guard<std::mutex> lock(g_xnetMutex);
-    if (!g_xnetUsers) return SocketFailure(WSANOTINITIALISED);
+    if (!g_xnetUsers) return XNetFailure(WSANOTINITIALISED);
     if (stats->dwSizeOfStruct != sizeof(XNQOSLISTENSTATS))
-        return SocketFailure(WSAEINVAL);
+        return XNetFailure(WSAEINVAL);
     if (FindRegisteredKey(*keyId) == g_registeredKeys.end())
-        return SocketFailure(WSAEINVAL);
+        return XNetFailure(WSAEINVAL);
     auto listener = FindQosListener(*keyId);
-    if (listener == g_qosListeners.end()) return SocketFailure(WSAEINVAL);
+    if (listener == g_qosListeners.end()) return XNetFailure(WSAEINVAL);
     *stats = listener->stats;
     return 0;
 }
