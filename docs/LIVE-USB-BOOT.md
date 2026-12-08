@@ -57,12 +57,14 @@ This is a boot-layout and namespace milestone, **not a finished live-USB
 console replacement**:
 
 1. The launcher now automatically selects a dashboard XBE from an internal fixed disk and no longer opens the XBE file picker.
-2. Physical DVD insertion monitoring and XDVD/XDVDFS media detection are not
-   wired into the launcher.
-3. The current XDVDFS module opens image files, not raw optical devices, and
-   the guest cannot yet read an XDVDFS disc as a mounted D: filesystem.
-4. Full disc extraction or a read-only XDVDFS guest file bridge is required
-   before a game can load its assets from a physical disc.
+2. The launcher now forwards Windows device-arrival notifications and checks
+   physical optical drives for an XDVDFS volume containing root `default.xbe`.
+3. The XDVDFS reader can open a raw optical-device path, perform sector-aligned
+   reads, and extract the disc tree to an HDD-backed cache before launching the
+   extracted `default.xbe`; the guest then resolves `D:` against that title tree.
+4. Physical-disc support still needs a real Xbox DVD test. Drive firmware,
+   media layout, unreadable sectors, and extraction capacity can still prevent
+   launch; no physical XDVD has passed acceptance yet.
 5. The WinPE image/USB creation workflow and clean-machine boot test are not
    yet supplied.
 6. Fullscreen host presentation and title rendering still need end-to-end
