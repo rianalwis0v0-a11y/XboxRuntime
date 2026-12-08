@@ -27,7 +27,7 @@ if not defined XBOX_RUNTIME_DASHBOARD_ROOT (
     exit /b 2
 )
 
-set "XBOX_RUNTIME_DISC_CACHE_ROOT=%XBOX_RUNTIME_DASHBOARD_ROOT%\\_XboxRuntimeDiscCache"
+set "XBOX_RUNTIME_DISC_CACHE_ROOT=%XBOX_RUNTIME_DASHBOARD_ROOT%\_XboxRuntimeDiscCache"
 if not exist "%~dp0boot.exe" (
     echo XboxRuntime: boot.exe is missing from %~dp0
     pause
