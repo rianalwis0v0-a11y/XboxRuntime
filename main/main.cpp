@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <dbt.h>
-#include "../modules/xdvdfs/xdvdfs.h"
 
 #include "main.h"
 
@@ -17,6 +16,21 @@ namespace XboxRuntime
     using ModuleStart = int (__cdecl*)();
     using ModuleStop = void (__cdecl*)();
     using LoadXbe = int (__cdecl*)(const wchar_t*);
+
+    struct XDVDFS_VOLUME_INFO {
+        uint64_t partitionOffset;
+        uint32_t rootDirectorySector;
+        uint32_t rootDirectorySize;
+        uint64_t imageSize;
+    };
+    struct XDVDFS_FILE_INFO {
+        uint32_t startSector;
+        uint32_t size;
+        uint8_t attributes;
+        uint8_t nameLength;
+        char name[256];
+    };
+    static constexpr uint8_t XDVDFS_ATTR_DIRECTORY = 0x10;
 
     struct Module
     {
