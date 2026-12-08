@@ -35,6 +35,7 @@ __declspec(dllexport) int __cdecl XDVDFS_OpenImage(const wchar_t* imagePath, XDV
 __declspec(dllexport) void __cdecl XDVDFS_CloseImage(void);
 __declspec(dllexport) int __cdecl XDVDFS_GetFileInfo(const char* path, XDVDFS_FILE_INFO* info);
 __declspec(dllexport) int __cdecl XDVDFS_ReadFile(const char* path, uint64_t offset, void* buffer, uint32_t bytesToRead, uint32_t* bytesRead);
+__declspec(dllexport) int __cdecl XDVDFS_ExtractImageW(const wchar_t* destinationRoot);
 
 #ifdef __cplusplus
 }
