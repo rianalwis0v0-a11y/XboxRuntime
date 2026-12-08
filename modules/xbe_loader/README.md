@@ -34,14 +34,22 @@ and non-kernel-import directory addresses are passed through unchanged; full TLS
 allocation/callback semantics and import-directory interpretation remain the
 backend's responsibility.
 
-The parser validates the XBEH header, versioned certificate extent (including legacy v1), section table and
-section ranges and names, retail/debug entry-point and thunk decoding, bounded
-kernel thunk-table termination, TLS bounds, and library-version table bounds.
+The parser validates the XBEH header, versioned certificate extent (including
+legacy v1), section table and section ranges and names, retail/debug entry-point
+and thunk decoding, bounded kernel thunk-table termination, complete bounded
+non-kernel import descriptor/name/thunk lists, TLS directory/template/index
+ranges, and null-terminated TLS callback arrays whose targets must be executable.
+These checks validate structure only: import binding, per-thread TLS allocation,
+callback invocation, section page protection, and lazy section reference-count
+semantics still belong to the execution backend.
 The Windows integration tests load both a synthetic XBE and an NXDK-built
 homebrew XBE through the x64 DLL and a fake ABI v2 backend. The NXDK fixture is
 built in CI from the pinned XboxDev/nxdk revision and its `samples/hello`
 source; the generated `default.xbe` is passed to `LoadXbe`. These tests check
 real-file parsing, exact-base reservation requests, section mapping, backend
 handoff, and stop/release ordering. The fake backend does not execute Xbox
-instructions, so this is not a guest CPU execution test or a retail game boot. The 256-byte RSA signature is retained in the
-mapped header but is not cryptographically verified by this module.
+instructions, so this is not a guest CPU execution test or a retail game boot. The 256-byte RSA signature is retained in the mapped header but is not
+cryptographically verified by this module. Header-digest verification,
+certificate policy (region/media type), and the Xbox secure-boot decision are
+also not implemented; the loader must not treat a structurally valid XBE as
+authenticated or retail-compatible.
