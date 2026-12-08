@@ -85,7 +85,7 @@ namespace XboxRuntime
 
     static std::wstring ModulePath(const wchar_t* name)
     {
-        return runtimeDirectory + L"\\\\" + name;
+        return runtimeDirectory + L"\\" + name;
     }
 
     static bool LoadModule(Module& module)
