@@ -3,9 +3,11 @@ name: Xbox kernel memory and object API tests
 on:
   push:
     branches:
+      - main
       - work/kernel-memory-apis
   pull_request:
     branches:
+      - main
       - work/kernel-execution-backend
   workflow_dispatch:
 
