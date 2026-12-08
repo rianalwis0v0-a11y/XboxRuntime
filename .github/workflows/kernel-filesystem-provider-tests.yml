@@ -3,6 +3,7 @@ name: Kernel filesystem provider integration tests
 on:
   push:
     branches:
+      - main
       - work/filesystem-provider-integration-current
     paths:
       - "guest32/kernel_filesystem_bridge.*"
@@ -20,6 +21,7 @@ on:
       - ".github/workflows/kernel-filesystem-provider-tests.yml"
   pull_request:
     branches:
+      - main
       - work/kernel-combined-clean-import
     paths:
       - "guest32/kernel_filesystem_bridge.*"
