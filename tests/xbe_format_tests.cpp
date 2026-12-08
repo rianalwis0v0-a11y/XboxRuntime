@@ -224,6 +224,8 @@ int main() {
     Put32(validImports, 0x15C, 0x00011040);
     Put32(validImports, 0x440, 0x000110A0); // thunk array
     Put32(validImports, 0x444, 0x00011080); // UTF-16 image name
+    Put32(validImports, 0x448, 0);          // descriptor-list terminator
+    Put32(validImports, 0x44C, 0);
     const char16_t importName[] = u"xapi.dll";
     for (std::size_t i = 0; i < sizeof(importName) / sizeof(importName[0]); ++i)
         Put16(validImports, 0x480 + i * 2u,
