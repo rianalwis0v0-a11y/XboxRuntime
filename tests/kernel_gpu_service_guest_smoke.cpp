@@ -68,15 +68,15 @@ DWORD WINAPI ServerMain(void* raw) {
                  0, 4, nullptr, 0, 0, nullptr, 0) &&
         Exchange(pipe, 4, XboxGpuRpcSubmitMethod, 3, 0x180, 0xDEADBEEFu,
                  0, nullptr, 0, 0, nullptr, 0) &&
-        Exchange(pipe, 5, XboxGpuRpcFlush, 0, 0, 0, 0,
+        Exchange(pipe, 5, XboxGpuRpcSubmitDmaPushBuffer, 2, 0x1234, 0x40, 0x80,\n                 nullptr, 0, (uint64_t(7) << 32) | 0x80u, nullptr, 0) &&\n        Exchange(pipe, 6, XboxGpuRpcFlush, 0, 0, 0, 0,
                  nullptr, 0, 0, nullptr, 0) &&
-        Exchange(pipe, 6, XboxGpuRpcReadVram, 0x200, sizeof(readData), 0, 0,
+        Exchange(pipe, 7, XboxGpuRpcReadVram, 0x200, sizeof(readData), 0, 0,
                  nullptr, 0, sizeof(readData), readData, sizeof(readData)) &&
-        Exchange(pipe, 7, XboxGpuRpcWriteVram, 0x300, sizeof(writeData), 0, 0,
+        Exchange(pipe, 8, XboxGpuRpcWriteVram, 0x300, sizeof(writeData), 0, 0,
                  writeData, sizeof(writeData), 0, nullptr, 0) &&
-        Exchange(pipe, 8, XboxGpuRpcReadRamin, 0x400, sizeof(raminData), 0, 0,
+        Exchange(pipe, 9, XboxGpuRpcReadRamin, 0x400, sizeof(raminData), 0, 0,
                  nullptr, 0, sizeof(raminData), raminData, sizeof(raminData)) &&
-        Exchange(pipe, 9, XboxGpuRpcWriteRamin, 0x500, sizeof(writeData), 0, 0,
+        Exchange(pipe, 10, XboxGpuRpcWriteRamin, 0x500, sizeof(writeData), 0, 0,
                  writeData, sizeof(writeData), 0, nullptr, 0);
     FlushFileBuffers(pipe);
     DisconnectNamedPipe(pipe);
@@ -114,6 +114,10 @@ int main() {
          value == 0x12345678u;
     ok = ok && XboxKernelGpuWriteRegister(0x104, 4, 0x89ABCDEFu);
     ok = ok && XboxKernelGpuSubmitMethod(3, 0x180, 0xDEADBEEFu);
+    uint32_t newGet = 0, methodsSubmitted = 0;
+    ok = ok && XboxKernelGpuSubmitDmaPushBuffer(
+        2, 0x1234, 0x40, 0x80, &newGet, &methodsSubmitted) &&
+        newGet == 0x80 && methodsSubmitted == 7;
     ok = ok && XboxKernelGpuFlush();
     ok = ok && XboxKernelGpuReadVram(0x200, buffer, sizeof(buffer)) &&
          std::memcmp(buffer, expectedVram, sizeof(buffer)) == 0;

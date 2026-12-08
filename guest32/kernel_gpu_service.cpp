@@ -117,6 +117,17 @@ BOOL XboxKernelGpuWriteRegister(uint32_t offset, uint32_t width, uint64_t value)
 BOOL XboxKernelGpuSubmitMethod(uint32_t subchannel, uint32_t method, uint32_t parameter) {
     return Call(XboxGpuRpcSubmitMethod, subchannel, method, parameter, 0, nullptr) ? TRUE : FALSE;
 }
+BOOL XboxKernelGpuSubmitDmaPushBuffer(uint32_t channel, uint32_t handle,
+    uint32_t get, uint32_t put, uint32_t* new_get, uint32_t* methods_submitted) {
+    if (channel > 31u || (get & 3u) || (put & 3u) || get > put)
+        return FALSE;
+    uint64_t result = 0;
+    if (!Call(XboxGpuRpcSubmitDmaPushBuffer, channel, handle, get, put, &result))
+        return FALSE;
+    if (new_get) *new_get = static_cast<uint32_t>(result);
+    if (methods_submitted) *methods_submitted = static_cast<uint32_t>(result >> 32);
+    return TRUE;
+}
 BOOL XboxKernelGpuFlush(void) {
     return Call(XboxGpuRpcFlush, 0, 0, 0, 0, nullptr) ? TRUE : FALSE;
 }

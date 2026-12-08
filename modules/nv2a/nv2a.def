@@ -6,6 +6,7 @@ EXPORTS
     XboxNV2A_ReadRegister
     XboxNV2A_WriteRegister
     XboxNV2A_SubmitMethod
+    XboxNV2A_SubmitDMAPushBuffer
     XboxNV2A_Flush
     XboxNV2A_ReadVRAM
     XboxNV2A_WriteVRAM

@@ -101,6 +101,7 @@ bool RuntimeEepromPath(std::wstring& path) {
 using GpuReadRegisterFn = uint64_t (__cdecl*)(uint32_t, unsigned int);
 using GpuWriteRegisterFn = int (__cdecl*)(uint32_t, uint64_t, unsigned int);
 using GpuSubmitMethodFn = int (__cdecl*)(uint32_t, uint32_t, uint32_t);
+using GpuSubmitDmaPushBufferFn = int (__cdecl*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*);
 using GpuFlushFn = void (__cdecl*)();
 using GpuMemoryReadFn = int (__cdecl*)(uint32_t, void*, uint32_t);
 using GpuMemoryWriteFn = int (__cdecl*)(uint32_t, const void*, uint32_t);
@@ -193,6 +194,8 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
         providerStarted ? GetProcAddress(provider, "XboxNV2A_WriteRegister") : nullptr);
     const auto submitMethod = reinterpret_cast<GpuSubmitMethodFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_SubmitMethod") : nullptr);
+    const auto submitDmaPushBuffer = reinterpret_cast<GpuSubmitDmaPushBufferFn>(
+        providerStarted ? GetProcAddress(provider, "XboxNV2A_SubmitDMAPushBuffer") : nullptr);
     const auto flush = reinterpret_cast<GpuFlushFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_Flush") : nullptr);
     const auto readVram = reinterpret_cast<GpuMemoryReadFn>(
@@ -204,7 +207,7 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
     const auto writeRamin = reinterpret_cast<GpuMemoryWriteFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_WriteRAMIN") : nullptr);
     const bool providerReady = providerStarted && rendererReady && readRegister && writeRegister &&
-        submitMethod && flush && readVram && writeVram && readRamin && writeRamin;
+        submitMethod && submitDmaPushBuffer && flush && readVram && writeVram && readRamin && writeRamin;
     if (providerStarted && !providerReady) {
         Log(L"NV2A provider is missing one or more required C ABI exports.");
         if (providerStop) providerStop();
@@ -261,6 +264,23 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
                 response.status = submitMethod(request.arg0, request.arg1, request.arg2) == 0
                     ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
             break;
+        case XboxGpuRpcSubmitDmaPushBuffer: {
+            if (request.payload_size != 0) goto cleanup;
+            if (request.arg0 > 31u) {
+                response.status = ERROR_INVALID_PARAMETER;
+                break;
+            }
+            if (submitDmaPushBuffer) {
+                uint32_t newGet = request.arg2;
+                uint32_t methodsSubmitted = 0;
+                const int result = submitDmaPushBuffer(
+                    request.arg0, request.arg1, request.arg2, request.arg3,
+                    &newGet, &methodsSubmitted);
+                response.status = result == 0 ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
+                response.value = (uint64_t(methodsSubmitted) << 32) | newGet;
+            }
+            break;
+        }
         case XboxGpuRpcFlush:
             if (request.payload_size != 0) goto cleanup;
             if (flush) {

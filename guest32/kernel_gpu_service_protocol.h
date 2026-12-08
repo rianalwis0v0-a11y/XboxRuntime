@@ -26,7 +26,8 @@ enum XboxGpuRpcOpcode {
     XboxGpuRpcReadVram = 5,
     XboxGpuRpcWriteVram = 6,
     XboxGpuRpcReadRamin = 7,
-    XboxGpuRpcWriteRamin = 8
+    XboxGpuRpcWriteRamin = 8,
+    XboxGpuRpcSubmitDmaPushBuffer = 9
 };
 
 #pragma pack(push, 1)
