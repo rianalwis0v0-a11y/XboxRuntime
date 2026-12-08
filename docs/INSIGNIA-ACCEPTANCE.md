@@ -137,3 +137,18 @@ functions are not implemented. The current XBE loader still does not hook
 statically linked XNet/XSocket code inside retail titles, so these routines
 are not yet automatically invoked by arbitrary XBEs. A passing build and
 runtime test are still required; no Windows/MSVC build has been run here.
+
+
+## Guest resolver update (2026-12-08)
+
+The guest transport now attempts an explicit IPv4 A query against Insignia's documented primary resolver (46.101.64.175) before falling back to the Windows resolver. This path is shared by XNetDnsLookup and hostname-based socket connection helpers through XboxNetResolveIPv4 / Resolve.
+
+For a LAN insigniaDNS forwarder, set the guest process environment variable XBOX_RUNTIME_INSIGNIA_DNS to that forwarder's IPv4 address. The resolver validates the DNS transaction ID, response source address and port, response flags, question count, compressed-name bounds, and A-record bounds before accepting an address. Localhost and single-label names continue through the Windows resolver.
+
+This is DNS routing only. It does not implement XNet online identity, XNKID security associations, XNet service-address translation, NAT traversal, XOnline sign-in/session protocols, or the title's statically linked XNet call path. The guest API registry can resolve named non-kernel imports when an XBE actually contains them, but that is not proof that statically linked XNet routines inside arbitrary retail titles are intercepted.
+
+## Current acceptance result
+
+The networking workflow has passed the x86 guest build, guest API registry smoke test, and host networking smoke test at the previous networking baseline. The Insignia-first DNS change is committed separately and its CI run must pass before this update is considered build-verified.
+
+**Insignia sign-in / Xbox Live acceptance remains NOT PASSED.** No supported retail title has yet completed a real Insignia connection, authentication, account sign-in, or multiplayer session in XboxRuntime. The next blockers are verified title-call interception, complete online XNet address/key/security semantics, and XOnline/dashboard sign-in coverage.
