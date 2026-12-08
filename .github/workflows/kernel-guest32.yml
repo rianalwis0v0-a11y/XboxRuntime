@@ -139,6 +139,15 @@ jobs:
 
       - name: Run NV2A shader validation tests
         run: ctest --test-dir build-nv2a -C Release --output-on-failure -R "nv2a_vertex_shader_smoke|nv2a_smoke"
+
+      - name: Configure input provider
+        run: cmake -S modules/input -B build-input -A x64
+
+      - name: Build input provider and ABI smoke test
+        run: cmake --build build-input --config Release --target input input_smoke
+
+      - name: Run deterministic input translation test
+        run: ctest --test-dir build-input -C Release --output-on-failure -R "^input_smoke$"
       - name: Verify NV2A provider ABI exports
         shell: pwsh
         run: |
