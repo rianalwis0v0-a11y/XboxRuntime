@@ -16,6 +16,12 @@ static void Put32(std::vector<std::uint8_t>& bytes, std::size_t offset,
     bytes[offset + 3] = static_cast<std::uint8_t>(value >> 24);
 }
 
+static void Put16(std::vector<std::uint8_t>& bytes, std::size_t offset,
+                  std::uint16_t value) {
+    bytes[offset + 0] = static_cast<std::uint8_t>(value);
+    bytes[offset + 1] = static_cast<std::uint8_t>(value >> 8);
+}
+
 static std::vector<std::uint8_t> MakeValidXbe(std::uint32_t sectionCount = 1) {
     std::vector<std::uint8_t> file(0x800, 0);
     Put32(file, 0x000, kMagic);
@@ -211,22 +217,25 @@ int main() {
     assert(Parse(badImportDirectory.data(), badImportDirectory.size(), &image).error ==
            Error::InvalidImportDirectory);
 
-    // Validate the complete non-kernel import descriptor list, module name,
-    // counted thunk entries, and descriptor-list terminator.
+    // Xbox import descriptors contain a thunk-array VA followed by a
+    // UTF-16 module-name VA. Both the descriptor list and each thunk array
+    // are terminated by a zero pointer/value.
     auto validImports = file;
     Put32(validImports, 0x15C, 0x00011040);
-    Put32(validImports, 0x440, 0x00011080); // image name
-    Put32(validImports, 0x444, 1);          // one import
-    Put32(validImports, 0x448, 0x000110A0); // thunk array
-    std::memcpy(validImports.data() + 0x480, "xapi.dll", 9);
-    Put32(validImports, 0x4A0, 1);          // ordinal thunk
-    Put32(validImports, 0x4A4, 0);          // thunk terminator
+    Put32(validImports, 0x440, 0x000110A0); // thunk array
+    Put32(validImports, 0x444, 0x00011080); // UTF-16 image name
+    const char16_t importName[] = u"xapi.dll";
+    for (std::size_t i = 0; i < sizeof(importName) / sizeof(importName[0]); ++i)
+        Put16(validImports, 0x480 + i * 2u,
+              static_cast<std::uint16_t>(importName[i]));
+    Put32(validImports, 0x4A0, 0x80000001u); // ordinal thunk
+    Put32(validImports, 0x4A4, 0);            // thunk terminator
     Image importImage{};
     assert(Parse(validImports.data(), validImports.size(), &importImage));
-    auto unterminatedImportThunks = validImports;
-    Put32(unterminatedImportThunks, 0x4A4, 2);
-    assert(Parse(unterminatedImportThunks.data(),
-                 unterminatedImportThunks.size(), &image).error ==
+    auto invalidImportThunkAddress = validImports;
+    Put32(invalidImportThunkAddress, 0x440, 0x00012000); // unmapped
+    assert(Parse(invalidImportThunkAddress.data(),
+                 invalidImportThunkAddress.size(), &image).error ==
            Error::InvalidImportDirectory);
 
     auto badMagic = file;
