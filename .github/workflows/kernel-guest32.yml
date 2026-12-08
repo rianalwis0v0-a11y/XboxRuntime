@@ -135,10 +135,10 @@ jobs:
         run: cmake -S modules/nv2a -B build-nv2a -A x64
 
       - name: Build NV2A provider
-        run: cmake --build build-nv2a --config Release --target nv2a nv2a_vertex_shader_smoke nv2a_smoke
+        run: cmake --build build-nv2a --config Release --target nv2a nv2a_vertex_shader_smoke nv2a_smoke nv2a_hlsl_smoke
 
       - name: Run NV2A shader validation tests
-        run: ctest --test-dir build-nv2a -C Release --output-on-failure -R "nv2a_vertex_shader_smoke|nv2a_smoke"
+        run: ctest --test-dir build-nv2a -C Release --output-on-failure -R "nv2a_vertex_shader_smoke|nv2a_smoke|nv2a_hlsl_smoke"
 
       - name: Configure input provider
         run: cmake -S modules/input -B build-input -A x64
