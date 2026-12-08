@@ -2,10 +2,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <dbt.h>
 
 #include "main.h"
 
 #include <string>
+#include <cstdint>
+#include <algorithm>
+#include <cwchar>
 #include <vector>
 
 namespace XboxRuntime
@@ -13,6 +17,21 @@ namespace XboxRuntime
     using ModuleStart = int (__cdecl*)();
     using ModuleStop = void (__cdecl*)();
     using LoadXbe = int (__cdecl*)(const wchar_t*);
+
+    struct XDVDFS_VOLUME_INFO {
+        uint64_t partitionOffset;
+        uint32_t rootDirectorySector;
+        uint32_t rootDirectorySize;
+        uint64_t imageSize;
+    };
+    struct XDVDFS_FILE_INFO {
+        uint32_t startSector;
+        uint32_t size;
+        uint8_t attributes;
+        uint8_t nameLength;
+        char name[256];
+    };
+    static constexpr uint8_t XDVDFS_ATTR_DIRECTORY = 0x10;
 
     struct Module
     {
@@ -38,6 +57,7 @@ namespace XboxRuntime
     static std::wstring runtimeDirectory;
 
     static bool running = false;
+    static std::wstring activeDiscDevice;
 
     static void Log(const wchar_t* message)
     {
@@ -60,34 +80,32 @@ namespace XboxRuntime
 
         systemDirectory.assign(systemPath, length);
 
-        wchar_t windowsPath[32768]{};
-
-        length = GetWindowsDirectoryW(
-            windowsPath,
-            static_cast<UINT>(_countof(windowsPath))
-        );
-
-        if (!length || length >= _countof(windowsPath))
+        // Resolve this DLL's own directory rather than assuming that
+        // binaries were copied into Windows\\System32. This allows the
+        // same package to run from a WinPE USB volume.
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&FindDirectories), &self))
             return false;
-
-        std::wstring windowsDirectory(windowsPath, length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        wchar_t modulePath[32768]{};
+        length = GetModuleFileNameW(
+            self, modulePath, static_cast<DWORD>(_countof(modulePath))
+        );
+        if (!length || length >= _countof(modulePath))
+            return false;
+        std::wstring moduleFile(modulePath, length);
+        size_t separator = moduleFile.find_last_of(L"\\\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        runtimeDirectory =
-            windowsDirectory.substr(0, separator) +
-            L"\\XboxRuntime";
-
+        runtimeDirectory = moduleFile.substr(0, separator);
         return true;
     }
 
     static std::wstring ModulePath(const wchar_t* name)
     {
-        return systemDirectory + L"\\" + name;
+        return runtimeDirectory + L"\\" + name;
     }
 
     static bool LoadModule(Module& module)
@@ -202,7 +220,7 @@ namespace XboxRuntime
             wchar_t root[] = L"A:\\\\";
             root[0] = static_cast<wchar_t>(L'A' + index);
 
-            if (GetDriveTypeW(root) == DRIVE_NO_ROOT_DIR)
+            if (GetDriveTypeW(root) != DRIVE_FIXED)
                 continue;
 
             const std::wstring driveRoot(root);
@@ -222,7 +240,23 @@ namespace XboxRuntime
                     (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
                 {
                     dashboardPath = candidate;
-                    Log(L"Found dashboard.xbe on a mounted drive.");
+                    const size_t separator = candidate.find_last_of(L"\\\\/");
+                    if (separator != std::wstring::npos)
+                    {
+                        std::wstring dashboardRoot = candidate.substr(0, separator);
+                        if (dashboardRoot.size() == 2 && dashboardRoot[1] == L':')
+                            dashboardRoot += L"\\";
+                        SetEnvironmentVariableW(L"XBOX_RUNTIME_DASHBOARD_ROOT", dashboardRoot.c_str());
+                        if (GetEnvironmentVariableW(L"XBOX_RUNTIME_DISC_CACHE_ROOT", nullptr, 0) == 0)
+                        {
+                            std::wstring cacheRoot = dashboardRoot;
+                            if (!cacheRoot.empty() && cacheRoot.back() != L'\\')
+                                cacheRoot += L"\\";
+                            cacheRoot += L"_XboxRuntimeDiscCache";
+                            SetEnvironmentVariableW(L"XBOX_RUNTIME_DISC_CACHE_ROOT", cacheRoot.c_str());
+                        }
+                    }
+                    Log(L"Found dashboard.xbe on an internal fixed drive.");
                     return true;
                 }
             }
@@ -234,54 +268,134 @@ namespace XboxRuntime
 
     static bool SelectTitle(std::wstring& titlePath)
     {
-        // Preselect dashboard.xbe when found, but always let the user choose
-        // any retail or homebrew XBE from any accessible drive.
-        std::wstring dashboard;
-        std::vector<wchar_t> path(32768, L'\0');
-        if (FindDashboard(dashboard) && dashboard.size() < path.size())
+        // A live-USB boot must enter the dashboard automatically; never
+        // stop at a desktop file picker during startup.
+        if (!FindDashboard(titlePath))
         {
-            std::copy(dashboard.begin(), dashboard.end(), path.begin());
-            path[dashboard.size()] = L'\0';
-        }
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize = sizeof(dialog);
-        dialog.lpstrFilter =
-            L"Xbox executable files (*.xbe)\0*.xbe\0All files (*.*)\0*.*\0\0";
-        dialog.lpstrFile = path.data();
-        dialog.nMaxFile = static_cast<DWORD>(path.size());
-        dialog.lpstrTitle = L"Select an Xbox XBE";
-        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
-                       OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
-
-        if (!GetOpenFileNameW(&dialog))
-        {
-            Log(L"No XBE selected.");
+            Log(L"No dashboard XBE found on an internal fixed disk.");
             return false;
         }
-
-        titlePath.assign(path.data());
         return true;
     }
 
-    static bool StartTitle()
+    static bool LaunchXbe(const std::wstring& title)
     {
         Module& loader = modules.back();
         auto loadXbe = reinterpret_cast<LoadXbe>(
             GetProcAddress(loader.handle, "LoadXbe")
         );
-
         if (!loadXbe)
         {
             Log(L"LoadXbe export not found.");
             return false;
         }
-
-        std::wstring title;
-        if (!SelectTitle(title))
-            return false;
-
-        Log(L"Starting selected XBE in the native x86 guest process.");
+        Log(L"Starting XBE in the native x86 guest process.");
         return loadXbe(title.c_str()) == 0;
+    }
+
+    static std::wstring ReadEnvironment(const wchar_t* name)
+    {
+        std::vector<wchar_t> buffer(32768);
+        DWORD length = GetEnvironmentVariableW(name, buffer.data(), DWORD(buffer.size()));
+        if (!length || length >= buffer.size()) return {};
+        return std::wstring(buffer.data(), length);
+    }
+
+    static bool TryLaunchInsertedDisc()
+    {
+        auto module = std::find_if(modules.begin(), modules.end(),
+            [](const Module& item) { return wcscmp(item.name, L"xdvdfs.dll") == 0; });
+        if (module == modules.end() || !module->handle) return false;
+
+        using OpenImage = int (__cdecl*)(const wchar_t*, XDVDFS_VOLUME_INFO*);
+        using CloseImage = void (__cdecl*)();
+        using GetFileInfo = int (__cdecl*)(const char*, XDVDFS_FILE_INFO*);
+        using ExtractImage = int (__cdecl*)(const wchar_t*);
+        auto openImage = reinterpret_cast<OpenImage>(GetProcAddress(module->handle, "XDVDFS_OpenImage"));
+        auto closeImage = reinterpret_cast<CloseImage>(GetProcAddress(module->handle, "XDVDFS_CloseImage"));
+        auto getFileInfo = reinterpret_cast<GetFileInfo>(GetProcAddress(module->handle, "XDVDFS_GetFileInfo"));
+        auto extractImage = reinterpret_cast<ExtractImage>(GetProcAddress(module->handle, "XDVDFS_ExtractImageW"));
+        if (!openImage || !closeImage || !getFileInfo || !extractImage) return false;
+
+        std::wstring cacheBase = ReadEnvironment(L"XBOX_RUNTIME_DISC_CACHE_ROOT");
+        if (cacheBase.empty())
+        {
+            wchar_t temp[32768]{};
+            DWORD length = GetTempPathW(DWORD(_countof(temp)), temp);
+            if (!length || length >= _countof(temp)) return false;
+            cacheBase = std::wstring(temp) + L"XboxRuntimeDiscCache";
+        }
+        if (!CreateDirectoryW(cacheBase.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        {
+            Log(L"Could not create the XDVDFS extraction cache.");
+            return false;
+        }
+
+        const DWORD drives = GetLogicalDrives();
+        for (unsigned int index = 0; index < 26; ++index)
+        {
+            if ((drives & (1u << index)) == 0) continue;
+            const wchar_t letter = static_cast<wchar_t>(L'A' + index);
+            wchar_t root[] = L"A:\\";
+            root[0] = letter;
+            if (GetDriveTypeW(root) != DRIVE_CDROM) continue;
+
+            std::wstring device = L"\\\\.\\";
+            device.push_back(letter);
+            device += L":";
+            if (device == activeDiscDevice) continue;
+
+            XDVDFS_VOLUME_INFO volume{};
+            if (openImage(device.c_str(), &volume) != 0) continue;
+
+            XDVDFS_FILE_INFO defaultXbe{};
+            if (getFileInfo("default.xbe", &defaultXbe) != 0 ||
+                (defaultXbe.attributes & XDVDFS_ATTR_DIRECTORY) != 0)
+            {
+                closeImage();
+                continue;
+            }
+
+            std::wstring destination = cacheBase + L"\\disc-" + letter +
+                L"-" + std::to_wstring(GetTickCount64());
+            if (!CreateDirectoryW(destination.c_str(), nullptr) ||
+                extractImage(destination.c_str()) != 0)
+            {
+                closeImage();
+                Log(L"XDVDFS disc extraction failed.");
+                continue;
+            }
+            closeImage();
+
+            const std::wstring title = destination + L"\\default.xbe";
+            if (GetFileAttributesW(title.c_str()) == INVALID_FILE_ATTRIBUTES)
+                continue;
+            if (LaunchXbe(title))
+            {
+                activeDiscDevice = device;
+                Log(L"Inserted Xbox DVD detected; default.xbe launched.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool StartTitle()
+    {
+        // If a game disc is already inserted at power-on, prefer it over
+        // the dashboard. Otherwise boot the dashboard from the HDD.
+        if (TryLaunchInsertedDisc()) return true;
+        std::wstring dashboard;
+        if (!SelectTitle(dashboard)) return false;
+        return LaunchXbe(dashboard);
+    }
+
+    static void HandleDeviceChange(WPARAM event)
+    {
+        if (event == DBT_DEVICEREMOVECOMPLETE)
+            activeDiscDevice.clear();
+        else if (event == DBT_DEVICEARRIVAL && running)
+            TryLaunchInsertedDisc();
     }
 }
 
@@ -328,6 +442,11 @@ extern "C" void __cdecl MainStop()
     StopModules();
 
     Log(L"XboxRuntime stopped.");
+}
+
+extern "C" __declspec(dllexport) void __cdecl MainOnDeviceChange(WPARAM event, LPARAM)
+{
+    XboxRuntime::HandleDeviceChange(event);
 }
 
 BOOL WINAPI DllMain(

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - work/nv2a-d3d11-integration
+      - work/live-usb-disc-boot
   workflow_dispatch:
 
 concurrency:

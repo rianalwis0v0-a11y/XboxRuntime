@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dbt.h>
 #include <mmsystem.h>
 #include <string>
 #include <vector>
@@ -18,9 +19,11 @@ namespace XboxBoot
 
     using MainStartFunction = int (__cdecl*)();
     using MainStopFunction = void (__cdecl*)();
+    using MainDeviceChangeFunction = void (__cdecl*)(WPARAM, LPARAM);
 
     static MainStartFunction g_mainStart = nullptr;
     static MainStopFunction g_mainStop = nullptr;
+    static MainDeviceChangeFunction g_mainDeviceChange = nullptr;
 
     static std::wstring g_systemDirectory;
     static std::wstring g_runtimeDirectory;
@@ -57,32 +60,19 @@ namespace XboxBoot
 
     static bool GetRuntimeDirectoryPath()
     {
-        // XboxRuntime data directory is expected beside
-        // the Windows folder, e.g. X:\XboxRuntime.
+        // Keep the runtime portable: boot.exe, main.dll and the runtime
+        // modules live together on the USB/device that launched the system.
         std::vector<wchar_t> buffer(32768);
-
-        UINT length = GetWindowsDirectoryW(
-            buffer.data(),
-            static_cast<UINT>(buffer.size())
+        DWORD length = GetModuleFileNameW(
+            nullptr, buffer.data(), static_cast<DWORD>(buffer.size())
         );
-
-        if (length == 0 || length >= buffer.size())
+        if (!length || length >= buffer.size())
             return false;
-
-        std::wstring windowsDirectory(buffer.data(), length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        std::wstring executable(buffer.data(), length);
+        size_t separator = executable.find_last_of(L"\\\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        std::wstring driveRoot =
-            windowsDirectory.substr(0, separator);
-
-        g_runtimeDirectory =
-            JoinPath(driveRoot, L"XboxRuntime");
-
+        g_runtimeDirectory = executable.substr(0, separator);
         return true;
     }
 
@@ -130,7 +120,7 @@ namespace XboxBoot
     const wchar_t* GetMainDllPath()
     {
         static std::wstring path;
-        path = JoinPath(g_systemDirectory, L"main.dll");
+        path = JoinPath(g_runtimeDirectory, L"main.dll");
         return path.c_str();
     }
 
@@ -212,7 +202,7 @@ namespace XboxBoot
             return true;
 
         std::wstring mainPath =
-            JoinPath(g_systemDirectory, L"main.dll");
+            JoinPath(g_runtimeDirectory, L"main.dll");
 
         g_mainModule = LoadLibraryExW(
             mainPath.c_str(),
@@ -234,6 +224,10 @@ namespace XboxBoot
 
         g_mainStop = reinterpret_cast<MainStopFunction>(
             GetProcAddress(g_mainModule, "MainStop")
+        );
+
+        g_mainDeviceChange = reinterpret_cast<MainDeviceChangeFunction>(
+            GetProcAddress(g_mainModule, "MainOnDeviceChange")
         );
 
         if (!g_mainStart)
@@ -286,6 +280,7 @@ namespace XboxBoot
 
         g_mainStart = nullptr;
         g_mainStop = nullptr;
+        g_mainDeviceChange = nullptr;
     }
 
     LRESULT CALLBACK WindowProcedure(
@@ -340,7 +335,7 @@ namespace XboxBoot
             {
                 MessageBoxW(
                     window,
-                    L"Could not start main.dll from Windows System32.",
+                    L"Could not start main.dll from the XboxRuntime boot folder.",
                     L"XboxRuntime",
                     MB_OK | MB_ICONERROR
                 );
@@ -348,6 +343,11 @@ namespace XboxBoot
                 DestroyWindow(window);
             }
             return 0;
+
+        case WM_DEVICECHANGE:
+            if (g_mainDeviceChange)
+                g_mainDeviceChange(wParam, lParam);
+            return TRUE;
 
         case WM_SIZE:
             if (g_animation)
