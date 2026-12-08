@@ -23,18 +23,19 @@ namespace XboxRuntime
         bool started = false;
     };
 
+    // Keep this list synchronized with the actual CMake module targets.
+    // Load the NV2A provider before the kernel, which attaches to its shared
+    // GPU-memory view during ModuleStart.
     static std::vector<Module> modules =
     {
-        { L"eeprom.dll" },
+        { L"nv2a.dll" },
         { L"xbox_storage.dll" },
         { L"fatx.dll" },
         { L"xdvdfs.dll" },
+        { L"audio.dll" },
+        { L"input.dll" },
+        { L"insignia_dns.dll" },
         { L"xbox_kernel.dll" },
-        { L"nv2a.dll" },
-        { L"xbox_graphics.dll" },
-        { L"xbox_audio.dll" },
-        { L"xbox_input.dll" },
-        { L"xbox_network.dll" },
         { L"xbe_loader.dll" }
     };
 
