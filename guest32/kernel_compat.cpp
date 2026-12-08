@@ -44,6 +44,8 @@ static uint32_t g_stubCount=0;
 static void* g_savedAv=nullptr;
 static std::array<std::array<uint8_t, 512>, 379> g_data{};
 static std::wstring g_titleDirectory;
+static std::wstring g_dashboardDirectory;
+static std::wstring g_bootDirectory;
 ULONG g_fileCacheSize = 1024 * 1024;
 std::array<uint8_t, 256> g_eeprom{};
 std::wstring g_eepromPath;
@@ -584,13 +586,22 @@ std::wstring TranslateXboxPath(const GuestUnicodeString* name){
     if(!name||!name->Buffer||!name->Length)return {};
     std::wstring p(name->Buffer,name->Length/sizeof(wchar_t));
     const std::wstring cd=L"\\Device\\Cdrom0";
-    const std::wstring hd=L"\\Device\\Harddisk0\\Partition1";
-    if(p.rfind(cd,0)==0)p=g_titleDirectory+p.substr(cd.size());
-    else if(p.rfind(hd,0)==0)p=g_titleDirectory+p.substr(hd.size());
-    else if(p.rfind(L"\\??\\",0)==0)p=p.substr(4);
+    const std::wstring systemPartition=L"\\Device\\Harddisk0\\Partition2";
+    if(p.rfind(cd,0)==0 && !g_titleDirectory.empty())
+        p=g_titleDirectory+p.substr(cd.size());
+    else if(p.rfind(systemPartition,0)==0 && !g_dashboardDirectory.empty())
+        p=g_dashboardDirectory+p.substr(systemPartition.size());
+    else if(p.rfind(L"\\??\\",0)==0)
+        p=p.substr(4);
     else if(p.size()>2&&p[1]==L':'&&(p[2]==L'\\'||p[2]==L'/')){
-        if(p[0]==L'D'||p[0]==L'd')p=g_titleDirectory+p.substr(2);
-    }else if(p[0]==L'\\')p=g_titleDirectory+p;
+        const wchar_t drive=static_cast<wchar_t>(towupper(p[0]));
+        const std::wstring* root=nullptr;
+        if(drive==L'C'&&!g_dashboardDirectory.empty())root=&g_dashboardDirectory;
+        else if(drive==L'D'&&!g_titleDirectory.empty())root=&g_titleDirectory;
+        else if(drive==L'X'&&!g_bootDirectory.empty())root=&g_bootDirectory;
+        if(root)p=*root+p.substr(2);
+    }else if(p[0]==L'\\'&&!g_titleDirectory.empty())
+        p=g_titleDirectory+p;
     return p;
 }
 DWORD FileAccess(uint32_t a){DWORD r=0;if(a&0x80000000u)r|=GENERIC_READ;if(a&0x40000000u)r|=GENERIC_WRITE;if(a&1)r|=GENERIC_READ;if(a&2)r|=GENERIC_WRITE;return r?r:GENERIC_READ;}
@@ -2576,8 +2587,26 @@ void XboxKernelFlushEeprom() {
     CloseHandle(f);
 }
 
+static std::wstring ReadEnvironmentPath(const wchar_t* name){
+    std::vector<wchar_t> buffer(32768);
+    DWORD length=GetEnvironmentVariableW(name,buffer.data(),DWORD(buffer.size()));
+    if(!length||length>=buffer.size())return {};
+    std::wstring value(buffer.data(),length);
+    while(value.size()>3&&(value.back()==L'\\'||value.back()==L'/'))value.pop_back();
+    return value;
+}
 void XboxKernelSetTitlePath(const wchar_t* path){
-    g_titleDirectory.clear();if(!path)return;g_titleDirectory=path;size_t p=g_titleDirectory.find_last_of(L"\\/");if(p!=std::wstring::npos)g_titleDirectory.resize(p);
+    g_titleDirectory.clear();
+    if(path&&*path){
+        g_titleDirectory=path;
+        size_t p=g_titleDirectory.find_last_of(L"\\/");
+        if(p!=std::wstring::npos)g_titleDirectory.resize(p);
+    }
+    // The WinPE bootstrap supplies these host roots. They are translated
+    // only inside the 32-bit Xbox guest; Windows host drive letters are not
+    // reassigned or overwritten.
+    g_dashboardDirectory=ReadEnvironmentPath(L"XBOX_RUNTIME_DASHBOARD_ROOT");
+    g_bootDirectory=ReadEnvironmentPath(L"XBOX_RUNTIME_BOOT_ROOT");
 }
 static void LogNetworkRelatedKernelImport(uint32_t ordinal) {
     const char* name = nullptr;
