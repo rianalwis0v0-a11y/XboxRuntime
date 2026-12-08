@@ -66,6 +66,9 @@ if(BUILD_TESTING)
     )
     add_dependencies(nv2a_smoke nv2a)
     add_test(NAME nv2a_smoke COMMAND nv2a_smoke)
+    set_tests_properties(nv2a_smoke PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/out"
+    )
     add_executable(nv2a_hlsl_smoke ../../tests/nv2a_hlsl_smoke.c)
     target_include_directories(nv2a_hlsl_smoke PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/xboxrecomp/src/d3d"
