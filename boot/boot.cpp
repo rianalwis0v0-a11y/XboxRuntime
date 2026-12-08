@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dbt.h>
 #include <mmsystem.h>
 #include <string>
 #include <vector>
@@ -18,9 +19,11 @@ namespace XboxBoot
 
     using MainStartFunction = int (__cdecl*)();
     using MainStopFunction = void (__cdecl*)();
+    using MainDeviceChangeFunction = void (__cdecl*)(WPARAM, LPARAM);
 
     static MainStartFunction g_mainStart = nullptr;
     static MainStopFunction g_mainStop = nullptr;
+    static MainDeviceChangeFunction g_mainDeviceChange = nullptr;
 
     static std::wstring g_systemDirectory;
     static std::wstring g_runtimeDirectory;
@@ -223,6 +226,10 @@ namespace XboxBoot
             GetProcAddress(g_mainModule, "MainStop")
         );
 
+        g_mainDeviceChange = reinterpret_cast<MainDeviceChangeFunction>(
+            GetProcAddress(g_mainModule, "MainOnDeviceChange")
+        );
+
         if (!g_mainStart)
         {
             OutputDebugStringW(
@@ -273,6 +280,7 @@ namespace XboxBoot
 
         g_mainStart = nullptr;
         g_mainStop = nullptr;
+        g_mainDeviceChange = nullptr;
     }
 
     LRESULT CALLBACK WindowProcedure(
@@ -335,6 +343,11 @@ namespace XboxBoot
                 DestroyWindow(window);
             }
             return 0;
+
+        case WM_DEVICECHANGE:
+            if (g_mainDeviceChange)
+                g_mainDeviceChange(wParam, lParam);
+            return TRUE;
 
         case WM_SIZE:
             if (g_animation)
