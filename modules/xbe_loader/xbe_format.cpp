@@ -310,7 +310,9 @@ Result Parse(const std::uint8_t* file, std::size_t fileSize,
             const std::uint64_t descriptorAddress =
                 static_cast<std::uint64_t>(parsed.nonKernelImportDirectoryAddress) +
                 static_cast<std::uint64_t>(descriptorIndex) * kImportDescriptorSize;
-            if (descriptorAddress > (std::numeric_limits<std::uint32_t>::max)())
+            if (descriptorAddress >
+                (std::numeric_limits<std::uint32_t>::max)() -
+                    (kImportDescriptorSize - 1u))
                 break;
             const auto descriptor = static_cast<std::uint32_t>(descriptorAddress);
             std::uint32_t imageName = 0;
