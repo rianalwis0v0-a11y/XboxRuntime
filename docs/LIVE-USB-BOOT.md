@@ -18,7 +18,9 @@ USB:\XboxRuntime\
   assets\
 ```
 
-The WinPE startup shell runs `StartXboxRuntime.cmd`. The script identifies the
+Copy `deployment/winpe/startnet.cmd` into the WinPE image as
+`Windows\\System32\\startnet.cmd`. After `wpeinit`, it locates the physical
+USB volume and runs `XboxRuntime\\StartXboxRuntime.cmd` automatically. The script identifies the
 USB volume from its own path, identifies an internal fixed disk containing
 `dashboard.xbe` or `xboxdash.xbe`, and passes those roots to the guest through
 environment variables.
@@ -54,7 +56,7 @@ physical USB device may have a different Windows letter.
 This is a boot-layout and namespace milestone, **not a finished live-USB
 console replacement**:
 
-1. The launcher now automatically selects a dashboard XBE from an internal fixed disk.
+1. The launcher now automatically selects a dashboard XBE from an internal fixed disk and no longer opens the XBE file picker.
 2. Physical DVD insertion monitoring and XDVD/XDVDFS media detection are not
    wired into the launcher.
 3. The current XDVDFS module opens image files, not raw optical devices, and
