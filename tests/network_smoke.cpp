@@ -123,6 +123,7 @@ int main() {
     // The remaining loopback checks need a receiver and a sender at once.
     // The one-socket quota was already verified above; raise it for this phase.
     params.cfgSockMaxDgramSockets = 2;
+    params.cfgSockMaxStreamSockets = 3;
     if (XNetCleanup() != 0 || !defaultsOk || XNetStartup(&params) != 0)
         return 48;
 
