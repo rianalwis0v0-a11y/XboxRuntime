@@ -3,6 +3,7 @@ name: XBE loader validation
 on:
   push:
     branches:
+      - main
       - work/xbe-loader
   pull_request:
     paths:
