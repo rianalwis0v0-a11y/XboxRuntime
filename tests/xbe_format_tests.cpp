@@ -112,6 +112,20 @@ int main() {
     assert(Parse(validTls.data(), validTls.size(), &tlsImage));
     assert(tlsImage.tlsAddress == 0x11000);
 
+    // TLS callbacks are a null-terminated VA array; each target must be
+    // inside an executable section.
+    auto validTlsCallbacks = validTls;
+    Put32(validTlsCallbacks, 0x40C, 0x00011080);
+    Put32(validTlsCallbacks, 0x480, 0x00011020);
+    Put32(validTlsCallbacks, 0x484, 0);
+    Image tlsCallbacksImage{};
+    assert(Parse(validTlsCallbacks.data(), validTlsCallbacks.size(),
+                 &tlsCallbacksImage));
+    auto invalidTlsCallback = validTlsCallbacks;
+    Put32(invalidTlsCallback, 0x480, 0x00010000); // mapped header, not code
+    assert(Parse(invalidTlsCallback.data(), invalidTlsCallback.size(),
+                 &image).error == Error::InvalidSection);
+
     // A TLS directory in an unmapped hole inside SizeOfImage must be rejected.
     auto tlsDirectoryInGap = file;
     Put32(tlsDirectoryInGap, 0x12C, 0x00012000);
@@ -195,6 +209,24 @@ int main() {
     auto badImportDirectory = file;
     Put32(badImportDirectory, 0x15C, 0xFFFFFFFC);
     assert(Parse(badImportDirectory.data(), badImportDirectory.size(), &image).error ==
+           Error::InvalidImportDirectory);
+
+    // Validate the complete non-kernel import descriptor list, module name,
+    // counted thunk entries, and descriptor-list terminator.
+    auto validImports = file;
+    Put32(validImports, 0x15C, 0x00011040);
+    Put32(validImports, 0x440, 0x00011080); // image name
+    Put32(validImports, 0x444, 1);          // one import
+    Put32(validImports, 0x448, 0x000110A0); // thunk array
+    std::memcpy(validImports.data() + 0x480, "xapi.dll", 9);
+    Put32(validImports, 0x4A0, 1);          // ordinal thunk
+    Put32(validImports, 0x4A4, 0);          // thunk terminator
+    Image importImage{};
+    assert(Parse(validImports.data(), validImports.size(), &importImage));
+    auto unterminatedImportThunks = validImports;
+    Put32(unterminatedImportThunks, 0x4A4, 2);
+    assert(Parse(unterminatedImportThunks.data(),
+                 unterminatedImportThunks.size(), &image).error ==
            Error::InvalidImportDirectory);
 
     auto badMagic = file;
