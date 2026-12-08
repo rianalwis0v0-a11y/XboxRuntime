@@ -5,7 +5,6 @@
 #include "main.h"
 #include "../modules/xbe_loader/xbe_backend_api.h"
 
-#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -132,75 +131,6 @@ namespace XboxRuntime
         return true;
     }
 
-    static bool RegisterXbeExecutionBackend()
-    {
-        HMODULE kernelHandle = nullptr;
-        HMODULE loaderHandle = nullptr;
-
-        for (const auto& module : modules)
-        {
-            if (wcscmp(module.name, L"xbox_kernel.dll") == 0)
-                kernelHandle = module.handle;
-            else if (wcscmp(module.name, L"xbe_loader.dll") == 0)
-                loaderHandle = module.handle;
-        }
-
-        if (!kernelHandle || !loaderHandle)
-        {
-            Log(L"Kernel or XBE loader module is unavailable.");
-            return false;
-        }
-
-        using GetBackendV2 = int (__cdecl*)(XBE_EXECUTION_BACKEND_V2*);
-        using RegisterBackendV2 = int (__cdecl*)(const XBE_EXECUTION_BACKEND_V2*);
-        auto getBackendV2 = reinterpret_cast<GetBackendV2>(
-            GetProcAddress(kernelHandle, "XBE_GetExecutionBackendV2"));
-        auto registerBackendV2 = reinterpret_cast<RegisterBackendV2>(
-            GetProcAddress(loaderHandle, "XBE_RegisterExecutionBackendV2"));
-
-        if (getBackendV2 && registerBackendV2)
-        {
-            XBE_EXECUTION_BACKEND_V2 backend{};
-            backend.size = sizeof(backend);
-            backend.version = XBE_EXECUTION_BACKEND_V2_VERSION;
-            if (getBackendV2(&backend) == 0 &&
-                registerBackendV2(&backend) == 0)
-            {
-                Log(L"Kernel guest execution backend ABI v2 registered.");
-                return true;
-            }
-            Log(L"ABI v2 provider was found but registration failed.");
-            return false;
-        }
-
-        // Compatibility path for kernels that still expose only the frozen
-        // v1 contract. This path cannot pass the mapped image to startGuest.
-        using GetBackendV1 = int (__cdecl*)(XBE_EXECUTION_BACKEND*);
-        using RegisterBackendV1 = int (__cdecl*)(const XBE_EXECUTION_BACKEND*);
-        auto getBackendV1 = reinterpret_cast<GetBackendV1>(
-            GetProcAddress(kernelHandle, "XBE_GetExecutionBackend"));
-        auto registerBackendV1 = reinterpret_cast<RegisterBackendV1>(
-            GetProcAddress(loaderHandle, "XBE_RegisterExecutionBackend"));
-        if (!getBackendV1 || !registerBackendV1)
-        {
-            Log(L"Kernel XBE backend provider or loader registration export is missing.");
-            return false;
-        }
-
-        XBE_EXECUTION_BACKEND backend{};
-        backend.size = sizeof(backend);
-        backend.version = XBE_EXECUTION_BACKEND_VERSION;
-        if (getBackendV1(&backend) != 0 ||
-            registerBackendV1(&backend) != 0)
-        {
-            Log(L"Could not connect the kernel guest execution backend.");
-            return false;
-        }
-
-        Log(L"Kernel guest execution backend ABI v1 registered (compatibility mode).");
-        return true;
-    }
-
     static void StopModules()
     {
         for (auto it = modules.rbegin();
@@ -257,9 +187,47 @@ namespace XboxRuntime
         return true;
     }
 
+    static bool RegisterGuestBackend()
+    {
+        Module* kernel = nullptr;
+        Module* loader = nullptr;
+        for (auto& module : modules) {
+            if (std::wstring(module.name) == L"xbox_kernel.dll") kernel = &module;
+            if (std::wstring(module.name) == L"xbe_loader.dll") loader = &module;
+        }
+        if (!kernel || !loader || !kernel->handle || !loader->handle) return false;
+
+        using GetBackend = int (__cdecl*)(XBE_EXECUTION_BACKEND_V2*);
+        using RegisterBackend = int (__cdecl*)(const XBE_EXECUTION_BACKEND_V2*);
+        auto getBackend = reinterpret_cast<GetBackend>(
+            GetProcAddress(kernel->handle, "XBE_GetExecutionBackendV2"));
+        auto registerBackend = reinterpret_cast<RegisterBackend>(
+            GetProcAddress(loader->handle, "XBE_RegisterExecutionBackendV2"));
+        if (!getBackend || !registerBackend) {
+            Log(L"ABI v2 backend provider or loader registration export is missing.");
+            return false;
+        }
+
+        XBE_EXECUTION_BACKEND_V2 backend{};
+        backend.size = sizeof(backend);
+        backend.version = XBE_EXECUTION_BACKEND_V2_VERSION;
+        if (getBackend(&backend) != 0 ||
+            backend.size < sizeof(XBE_EXECUTION_BACKEND_V2) ||
+            backend.version != XBE_EXECUTION_BACKEND_V2_VERSION ||
+            registerBackend(&backend) != 0) {
+            Log(L"Could not register the ABI v2 guest execution backend.");
+            return false;
+        }
+        Log(L"ABI v2 guest execution backend registered.");
+        return true;
+    }
+
     static bool StartDashboard()
     {
         Module& loader = modules.back();
+
+        if (!RegisterGuestBackend())
+            return false;
 
         auto loadXbe = reinterpret_cast<LoadXbe>(
             GetProcAddress(loader.handle, "LoadXbe")
@@ -273,6 +241,17 @@ namespace XboxRuntime
 
         std::wstring dashboard =
             runtimeDirectory + L"\\dashboard.xbe";
+
+        Module* kernel = nullptr;
+        for (auto& module : modules)
+            if (std::wstring(module.name) == L"xbox_kernel.dll") kernel = &module;
+        using SetTitlePath = int (__cdecl*)(const wchar_t*);
+        auto setTitlePath = kernel ? reinterpret_cast<SetTitlePath>(
+            GetProcAddress(kernel->handle, "XboxKernelSetGuestTitlePath")) : nullptr;
+        if (!setTitlePath || setTitlePath(dashboard.c_str()) != 0) {
+            Log(L"Could not pass dashboard path to guest kernel.");
+            return false;
+        }
 
         Log(L"Loading dashboard.xbe");
 
@@ -298,16 +277,35 @@ extern "C" int __cdecl MainStart()
     if (!StartModules())
         return 2;
 
-    if (!RegisterXbeExecutionBackend())
-    {
-        StopModules();
-        return 3;
+    // Discover Xbox-compatible storage before the guest process is created.
+    // The storage module exports the scanner; its environment configuration
+    // is inherited by xbe_guest32, where the bridge registers the mounts.
+    Module* storage = nullptr;
+    for (auto& module : modules)
+        if (std::wstring(module.name) == L"xbox_storage.dll") storage = &module;
+    using DiscoverStorage = int (__cdecl*)(DWORD*);
+    auto discoverStorage = storage && storage->handle
+        ? reinterpret_cast<DiscoverStorage>(
+            GetProcAddress(storage->handle, "XboxStorageDiscoverAndConfigure"))
+        : nullptr;
+    if (discoverStorage) {
+        DWORD discovered = 0;
+        const int discoveryStatus = discoverStorage(&discovered);
+        if (discoveryStatus == ERROR_SUCCESS) {
+            Log(L"Automatic storage discovery configured Xbox FATX/XDVDFS media.");
+        } else if (discoveryStatus == ERROR_NOT_FOUND) {
+            Log(L"No Xbox FATX partitions or XDVDFS optical media found; continuing.");
+        } else {
+            Log(L"Storage discovery encountered an error; continuing without auto-mounted media.");
+        }
+    } else {
+        Log(L"Storage discovery export unavailable; continuing with explicit configuration.");
     }
 
     if (!StartDashboard())
     {
         StopModules();
-        return 4;
+        return 3;
     }
 
     running = true;

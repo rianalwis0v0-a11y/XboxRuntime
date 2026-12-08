@@ -1,13 +1,5 @@
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
 #include <windows.h>
-#include <iphlpapi.h>
-#include <vector>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -31,30 +23,37 @@
 #include <memory>
 #include <atomic>
 #include "kernel_compat.h"
+#include "kernel_system.h"
+#include "kernel_nvsettings.h"
+#include "kernel_memory.h"
+#include "kernel_thread_exports.h"
+#include "kernel_io_completion.h"
+#include "kernel_io_exports.h"
+#include "kernel_directory_objects.h"
+#include "kernel_object_manager.h"
+#include "kernel_object_reference.h"
+#include "kernel_filesystem_bridge.h"
+#include "kernel_time.h"
+#include "thread_compat.h"
+#include "privileged_instruction.h"
+#include "kernel_crypto.h"
 #include "guest_api_registry.h"
-#include "static_xnet_trace.h"
 
 extern "C" void KernelDispatch();
-extern "C" void __cdecl XboxKernelTraceStaticXnetCall(uint32_t ordinal, uint32_t returnAddress);
 namespace {
-constexpr uint32_t kRetailThunk=0x5B6D40B6u, kDebugThunk=0xEFB1F152u;
 constexpr uint32_t kThunkMax=379;
 static uint8_t* g_image=nullptr;
-static uint32_t g_base=0,g_size=0,g_entry=0,g_tls=0;
+static uint32_t g_base=0,g_size=0,g_entry=0,g_tls=0,g_headerSize=0,g_sectionCount=0;
+static HANDLE g_startupEvent=nullptr;
 static void* g_stubPage=nullptr;
 static uint32_t g_stubCount=0;
 static void* g_savedAv=nullptr;
 static std::array<std::array<uint8_t, 512>, 379> g_data{};
 static std::wstring g_titleDirectory;
-static std::array<XboxStaticXnetRange, 16> g_staticXnetRanges{};
-static uint32_t g_staticXnetRangeCount = 0;
-static uint32_t g_staticXnetLibraryBuild = 0;
-static std::atomic<uint32_t> g_staticXnetTraceCount{0};
-static std::array<std::atomic<bool>, kThunkMax> g_staticXnetLogged{};
+struct GuestFilesystemHandle { XBOX_FS_FILE file=nullptr; ULONGLONG currentOffset=0; std::mutex mutex; bool closed=false; };
+std::mutex g_filesystemHandlesMutex;
+std::unordered_map<HANDLE,std::shared_ptr<GuestFilesystemHandle>> g_filesystemHandles;
 ULONG g_fileCacheSize = 1024 * 1024;
-std::array<uint8_t, 256> g_eeprom{};
-std::wstring g_eepromPath;
-std::mutex g_eepromMutex;
 std::mutex g_stringAllocationMutex;
 std::unordered_set<void*> g_stringAllocations;
 std::mutex g_kernelObjectMutex;
@@ -165,38 +164,25 @@ bool FreeStringAllocation(void* p) {
     HeapFree(GetProcessHeap(), 0, p);
     return true;
 }
-bool g_eepromReady = false;
-
 constexpr uint32_t kStatusInvalidParameter = 0xC000000Du;
 constexpr uint32_t kStatusDeviceNotConnected = 0xC000009Du;
 
 extern "C" uint32_t __stdcall K_HalReadSMBusValue(uint8_t address, uint8_t command, uint8_t word, uint32_t* value) {
     if (!value) return kStatusInvalidParameter;
-    if (address != 0xA8 || !g_eepromReady) return kStatusDeviceNotConnected;
+    if (address != 0xA8) return kStatusDeviceNotConnected;
     const uint32_t count = word ? 2u : 1u;
-    if (uint32_t(command) + count > g_eeprom.size()) return kStatusInvalidParameter;
-    std::lock_guard<std::mutex> lock(g_eepromMutex);
-    *value = g_eeprom[command];
-    if (word) *value |= uint32_t(g_eeprom[uint32_t(command) + 1]) << 8;
+    uint8_t bytes[2]{};
+    if (!XboxNvReadRaw(command, bytes, count)) return kStatusDeviceNotConnected;
+    *value = bytes[0];
+    if (word) *value |= uint32_t(bytes[1]) << 8;
     return 0;
 }
 
 extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t command, uint8_t word, uint32_t value) {
-    if (address != 0xA8 || !g_eepromReady) return kStatusDeviceNotConnected;
+    if (address != 0xA8) return kStatusDeviceNotConnected;
     const uint32_t count = word ? 2u : 1u;
-    if (uint32_t(command) + count > g_eeprom.size()) return kStatusInvalidParameter;
-    std::lock_guard<std::mutex> lock(g_eepromMutex);
-    g_eeprom[command] = uint8_t(value & 0xFFu);
-    if (word) g_eeprom[uint32_t(command) + 1] = uint8_t((value >> 8) & 0xFFu);
-    // Persist each SMBus write so a guest crash does not discard EEPROM changes.
-    HANDLE f = CreateFileW(g_eepromPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return kStatusDeviceNotConnected;
-    DWORD written = 0;
-    BOOL ok = WriteFile(f, g_eeprom.data(), DWORD(g_eeprom.size()), &written, nullptr);
-    if (ok) ok = (written == DWORD(g_eeprom.size())) && FlushFileBuffers(f);
-    CloseHandle(f);
-    return ok ? 0u : kStatusDeviceNotConnected;
+    uint8_t bytes[2] = { uint8_t(value & 0xFFu), uint8_t((value >> 8) & 0xFFu) };
+    return XboxNvWriteRaw(command, bytes, count) ? 0u : kStatusDeviceNotConnected;
 }
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
@@ -306,6 +292,24 @@ extern "C" LONG __stdcall K_KeInsertQueue(GuestKQueue* queue, GuestListEntry* en
 extern "C" LONG __stdcall K_KeInsertHeadQueue(GuestKQueue* queue, GuestListEntry* entry) {
     return InsertGuestQueueEntry(queue, entry, true);
 }
+
+extern "C" GuestListEntry* __stdcall K_KeRundownQueue(GuestKQueue* queue) {
+    if (!queue) return nullptr;
+    auto state = GetGuestQueueState(queue, true);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    GuestListEntry* head = &queue->EntryListHead;
+    if (head->Flink == head) return nullptr;
+    GuestListEntry* first = head->Flink;
+    GuestListEntry* last = head->Blink;
+    first->Blink = nullptr;
+    last->Flink = nullptr;
+    InitializeGuestList(head);
+    queue->Header.SignalState = 0;
+    queue->CurrentCount = 0;
+    g_activeGuestQueues.erase(queue);
+    state->changed.notify_all();
+    return first;
+}
 extern "C" GuestListEntry* __stdcall K_KeRemoveQueue(
     GuestKQueue* queue, ULONG, const LARGE_INTEGER* timeout) {
     if (!queue) return reinterpret_cast<GuestListEntry*>(uintptr_t(0xC000000Du));
@@ -388,12 +392,12 @@ extern "C" LONGLONG __fastcall K_ExInterlockedCompareExchange64(
 // receives only an entry pointer and therefore cannot locate its queue lock).
 struct GuestDeviceQueue {
     SHORT Type;
-    SHORT Size;
-    GuestListEntry DeviceListHead;
-    volatile LONG Lock;
+    UCHAR Size;
     UCHAR Busy;
-    UCHAR Reserved[3];
+    GuestListEntry DeviceListHead;
 };
+static_assert(sizeof(GuestDeviceQueue) == 12,
+              "NXDK KDEVICE_QUEUE x86 layout");
 struct GuestDeviceQueueEntry {
     GuestListEntry DeviceListEntry;
     ULONG SortKey;
@@ -409,9 +413,7 @@ extern "C" void __stdcall K_KeInitializeDeviceQueue(GuestDeviceQueue* queue) {
     queue->Size = sizeof(*queue);
     queue->DeviceListHead.Flink = &queue->DeviceListHead;
     queue->DeviceListHead.Blink = &queue->DeviceListHead;
-    queue->Lock = 0;
     queue->Busy = FALSE;
-    std::memset(queue->Reserved, 0, sizeof(queue->Reserved));
 }
 extern "C" BOOL __stdcall K_KeInsertDeviceQueue(GuestDeviceQueue* queue, GuestDeviceQueueEntry* entry) {
     if (!queue || !entry) return FALSE;
@@ -557,19 +559,52 @@ extern "C" LONG __fastcall K_InterlockedIncrement(volatile LONG*p){return Interl
 extern "C" LONG __fastcall K_InterlockedExchange(volatile LONG*p,LONG v){return InterlockedExchange(p,v);}
 extern "C" LONG __fastcall K_InterlockedExchangeAdd(volatile LONG*p,LONG v){return InterlockedExchangeAdd(p,v);}
 extern "C" DWORD __stdcall K_KeGetCurrentIrql(){return g_guestIrql;}
-extern "C" HANDLE __stdcall K_KeGetCurrentThread(){return GetCurrentThread();}
+// Resolve NT system services once. Xbox semantics stay in these wrappers;
+// the NT calls provide the host scheduling/clock primitives underneath.
+using NtDelayExecutionFn = LONG (NTAPI*)(BOOLEAN, PLARGE_INTEGER);
+using NtQueryPerformanceCounterFn = LONG (NTAPI*)(PLARGE_INTEGER, PLARGE_INTEGER);
+using NtYieldExecutionFn = LONG (NTAPI*)();
+template <typename T> static T ResolveNtService(const char* name) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? reinterpret_cast<T>(GetProcAddress(ntdll, name)) : nullptr;
+}
 extern "C" LONG __stdcall K_KeDelayExecutionThread(uint32_t, BOOL alertable, const LARGE_INTEGER* interval) {
-    if (!interval) { SwitchToThread(); return 0; }
-    const DWORD timeout = KernelTimeout(interval);
-    const DWORD result = SleepEx(timeout, alertable ? TRUE : FALSE);
-    // STATUS_USER_APC is returned when an alertable delay is interrupted.
+    if (!interval) {
+        static const NtYieldExecutionFn yield = ResolveNtService<NtYieldExecutionFn>("NtYieldExecution");
+        if (yield) return yield();
+        SwitchToThread();
+        return 0;
+    }
+    static const NtDelayExecutionFn delay = ResolveNtService<NtDelayExecutionFn>("NtDelayExecution");
+    if (delay) {
+        LARGE_INTEGER relative{};
+        relative.QuadPart = interval->QuadPart;
+        return delay(alertable ? TRUE : FALSE, &relative);
+    }
+    const DWORD result = SleepEx(KernelTimeout(interval), alertable ? TRUE : FALSE);
     return result == WAIT_IO_COMPLETION ? LONG(0x000000C0u) : 0;
 }
 extern "C" uint64_t __stdcall K_KeQueryPerformanceCounter(uint64_t*frequency){
-    LARGE_INTEGER c{},f{};QueryPerformanceCounter(&c);QueryPerformanceFrequency(&f);if(frequency)*frequency=f.QuadPart;return c.QuadPart;
+    static const NtQueryPerformanceCounterFn query =
+        ResolveNtService<NtQueryPerformanceCounterFn>("NtQueryPerformanceCounter");
+    LARGE_INTEGER counter{}, freq{};
+    if (query && query(&counter, &freq) >= 0) {
+        if (frequency) *frequency = static_cast<uint64_t>(freq.QuadPart);
+        return static_cast<uint64_t>(counter.QuadPart);
+    }
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&freq);
+    if (frequency) *frequency = static_cast<uint64_t>(freq.QuadPart);
+    return static_cast<uint64_t>(counter.QuadPart);
 }
-extern "C" uint64_t __stdcall K_KeQueryPerformanceFrequency(){LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return f.QuadPart;}
-extern "C" void __stdcall K_KeQuerySystemTime(LARGE_INTEGER*out){if(out){FILETIME ft{};GetSystemTimeAsFileTime(&ft);out->LowPart=ft.dwLowDateTime;out->HighPart=LONG(ft.dwHighDateTime);}}
+extern "C" uint64_t __stdcall K_KeQueryPerformanceFrequency(){
+    uint64_t frequency = 0;
+    (void)K_KeQueryPerformanceCounter(&frequency);
+    return frequency;
+}
+extern "C" void __stdcall K_KeQuerySystemTimeNative(LARGE_INTEGER*out){
+    if (out) out->QuadPart = XboxKernelCurrentSystemTime100ns();
+}
 extern "C" void* __stdcall K_MmAllocateContiguousMemory(uint32_t n){return VirtualAlloc(nullptr,n,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);}
 extern "C" void* __stdcall K_MmAllocateContiguousMemoryEx(uint32_t n,uint32_t,uint32_t,uint32_t,uint32_t){return K_MmAllocateContiguousMemory(n);}
 
@@ -585,99 +620,160 @@ extern "C" void __stdcall K_MmFreeContiguousMemory(void*p){if(p)VirtualFree(p,0,
 extern "C" void* __stdcall K_MmGetPhysicalAddress(void*p){return p;}
 extern "C" BOOL __stdcall K_MmIsAddressValid(void*p){MEMORY_BASIC_INFORMATION m{};return p&&VirtualQuery(p,&m,sizeof(m))&&m.State==MEM_COMMIT;}
 struct GuestUnicodeString { USHORT Length,MaximumLength; wchar_t* Buffer; };
-struct GuestXboxAnsiString { USHORT Length,MaximumLength; char* Buffer; };
-// Current Xbox kernel OBJECT_ATTRIBUTES is a 12-byte structure with an ANSI
-// OBJECT_STRING. Keep the older Windows-shaped Unicode fixture as a compatibility
-// path for the runtime's existing diagnostic XBE.
-struct GuestXboxObjectAttributes { HANDLE RootDirectory; GuestXboxAnsiString* ObjectName; ULONG Attributes; };
-struct GuestLegacyObjectAttributes {
-    ULONG Length; HANDLE RootDirectory; GuestUnicodeString* ObjectName; ULONG Attributes;
-    void* SecurityDescriptor; void* SecurityQualityOfService;
-};
+struct GuestAnsiString { USHORT Length,MaximumLength; char* Buffer; };
+static_assert(sizeof(GuestAnsiString) == 8, "NXDK ANSI_STRING must be 8 bytes on x86");
+struct GuestObjectAttributes { HANDLE RootDirectory; GuestAnsiString* ObjectName; ULONG Attributes; };
+static_assert(sizeof(GuestObjectAttributes) == 12, "NXDK OBJECT_ATTRIBUTES must be 12 bytes on x86");
 struct GuestIoStatusBlock { union { LONG Status; void* Pointer; }; ULONG Information; };
-
-std::wstring MapXboxPath(std::wstring p) {
-    const std::wstring cd = L"\\Device\\Cdrom0";
-    const std::wstring hd = L"\\Device\\Harddisk0\\Partition1";
-    const std::wstring configVolume = L"\\Device\\Harddisk0\\partition0";
-    if (_wcsnicmp(p.c_str(), cd.c_str(), cd.size()) == 0)
-        p = g_titleDirectory + p.substr(cd.size());
-    else if (_wcsnicmp(p.c_str(), hd.c_str(), hd.size()) == 0)
-        p = g_titleDirectory + p.substr(hd.size());
-    else if (_wcsicmp(p.c_str(), configVolume.c_str()) == 0) {
-        std::wstring root = g_eepromPath;
-        const size_t separator = root.find_last_of(L"\\/");
-        if (separator != std::wstring::npos) root.resize(separator);
-        else root = g_titleDirectory;
-        if (root.empty()) root = g_titleDirectory;
-        if (root.empty()) return {};
-
-        const std::wstring configPath = root + L"\\config.bin";
-        HANDLE file = CreateFileW(configPath.c_str(), GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return {};
-        LARGE_INTEGER current{};
-        const bool haveSize = GetFileSizeEx(file, &current) != FALSE;
-        constexpr LONGLONG expectedSize = 16ll * 512ll; // sectors 0..15; XNET config occupies 8..15.
-        bool valid = haveSize;
-        if (valid && current.QuadPart != expectedSize) {
-            LARGE_INTEGER zero{};
-            LARGE_INTEGER end{}; end.QuadPart = expectedSize;
-            valid = SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) &&
-                    SetEndOfFile(file) &&
-                    SetFilePointerEx(file, end, nullptr, FILE_BEGIN) &&
-                    SetEndOfFile(file);
-        }
-        CloseHandle(file);
-        if (!valid) return {};
-        return configPath;
-    } else if (p.rfind(L"\\??\\", 0) == 0)
-        p = p.substr(4);
-    else if (p.size() > 2 && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) {
-        if (p[0] == L'D' || p[0] == L'd') p = g_titleDirectory + p.substr(2);
-    } else if (!p.empty() && p[0] == L'\\')
-        p = g_titleDirectory + p;
+std::wstring TranslateXboxPath(const GuestAnsiString* name){
+    if(!name||!name->Buffer||!name->Length||name->Length>name->MaximumLength)return {};
+    const int characters = MultiByteToWideChar(CP_ACP, 0, name->Buffer,
+        static_cast<int>(name->Length), nullptr, 0);
+    if (characters <= 0) return {};
+    std::wstring p(static_cast<size_t>(characters), L'\0');
+    if (MultiByteToWideChar(CP_ACP, 0, name->Buffer, static_cast<int>(name->Length),
+        p.data(), characters) != characters) return {};
+    if (!XboxKernelResolveSymbolicLinks(&p)) return {};
+    const std::wstring cd=L"\\Device\\Cdrom0";
+    const std::wstring hd=L"\\Device\\Harddisk0\\Partition1";
+    if(p.rfind(cd,0)==0)p=g_titleDirectory+p.substr(cd.size());
+    else if(p.rfind(hd,0)==0)p=g_titleDirectory+p.substr(hd.size());
+    else if(p.rfind(L"\\??\\",0)==0)p=p.substr(4);
+    else if(p.size()>2&&p[1]==L':'&&(p[2]==L'\\'||p[2]==L'/')){
+        if(p[0]==L'D'||p[0]==L'd')p=g_titleDirectory+p.substr(2);
+    }else if(p[0]==L'\\')p=g_titleDirectory+p;
     return p;
 }
-std::wstring TranslateXboxPath(const GuestUnicodeString* name) {
-    if (!name || !name->Buffer || !name->Length ||
-        name->Length > name->MaximumLength || (name->Length & 1u)) return {};
-    return MapXboxPath(std::wstring(name->Buffer, name->Length / sizeof(wchar_t)));
+std::wstring TranslateXboxDevicePath(const GuestAnsiString* name) {
+    if (!name || !name->Buffer || !name->Length || name->Length > name->MaximumLength) return {};
+    const int n = MultiByteToWideChar(CP_ACP, 0, name->Buffer, int(name->Length), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring path(size_t(n), L'\0');
+    if (MultiByteToWideChar(CP_ACP, 0, name->Buffer, int(name->Length), path.data(), n) != n) return {};
+    if (!XboxKernelResolveSymbolicLinks(&path) || path.rfind(L"\\Device\\", 0) != 0) return {};
+    return path;
 }
-std::wstring TranslateXboxObjectPath(const void* rawAttributes) {
-    if (!rawAttributes) return {};
-    uint32_t first = 0;
-    std::memcpy(&first, rawAttributes, sizeof(first));
-    if (first == sizeof(GuestLegacyObjectAttributes)) {
-        const auto* oa = static_cast<const GuestLegacyObjectAttributes*>(rawAttributes);
-        if (oa->RootDirectory || !oa->ObjectName) return {};
-        return TranslateXboxPath(oa->ObjectName);
-    }
-
-    const auto* oa = static_cast<const GuestXboxObjectAttributes*>(rawAttributes);
-    if (oa->RootDirectory || !oa->ObjectName || !oa->ObjectName->Buffer ||
-        !oa->ObjectName->Length || oa->ObjectName->Length > oa->ObjectName->MaximumLength) return {};
-    const int chars = MultiByteToWideChar(CP_ACP, 0, oa->ObjectName->Buffer,
-        oa->ObjectName->Length, nullptr, 0);
-    if (chars <= 0) return {};
-    std::wstring path(static_cast<size_t>(chars), L'\0');
-    if (!MultiByteToWideChar(CP_ACP, 0, oa->ObjectName->Buffer,
-        oa->ObjectName->Length, path.data(), chars)) return {};
-    return MapXboxPath(path);
+std::shared_ptr<GuestFilesystemHandle> FindFilesystemHandle(HANDLE h) {
+    std::lock_guard<std::mutex> lock(g_filesystemHandlesMutex);
+    auto it=g_filesystemHandles.find(h);
+    return it==g_filesystemHandles.end()?nullptr:it->second;
+}
+HANDLE PublishFilesystemHandle(XBOX_FS_FILE file) {
+    if (!file) return nullptr;
+    try {
+        auto value=std::make_shared<GuestFilesystemHandle>(); value->file=file;
+        HANDLE token=reinterpret_cast<HANDLE>(value.get());
+        std::lock_guard<std::mutex> lock(g_filesystemHandlesMutex);
+        if (!g_filesystemHandles.emplace(token,value).second) return nullptr;
+        return token;
+    } catch (...) { return nullptr; }
+}
+bool CloseFilesystemHandle(HANDLE h) {
+    std::shared_ptr<GuestFilesystemHandle> value;
+    { std::lock_guard<std::mutex> lock(g_filesystemHandlesMutex);
+      auto it=g_filesystemHandles.find(h); if(it==g_filesystemHandles.end()) return false;
+      value=it->second; g_filesystemHandles.erase(it); }
+    std::lock_guard<std::mutex> lock(value->mutex);
+    if(!value->closed){value->closed=true;XboxFsClose(value->file);value->file=nullptr;}
+    return true;
+}
+void CloseAllFilesystemHandles() {
+    std::unordered_map<HANDLE,std::shared_ptr<GuestFilesystemHandle>> values;
+    { std::lock_guard<std::mutex> lock(g_filesystemHandlesMutex); values.swap(g_filesystemHandles); }
+    for(auto& item:values){auto& v=item.second;std::lock_guard<std::mutex> lock(v->mutex);
+        if(!v->closed){v->closed=true;XboxFsClose(v->file);v->file=nullptr;}}
 }
 DWORD FileAccess(uint32_t a){DWORD r=0;if(a&0x80000000u)r|=GENERIC_READ;if(a&0x40000000u)r|=GENERIC_WRITE;if(a&1)r|=GENERIC_READ;if(a&2)r|=GENERIC_WRITE;return r?r:GENERIC_READ;}
 DWORD FileDisposition(uint32_t d){switch(d){case 0:return CREATE_ALWAYS;case 1:return OPEN_EXISTING;case 2:return CREATE_NEW;case 3:return OPEN_ALWAYS;case 4:return TRUNCATE_EXISTING;case 5:return CREATE_ALWAYS;default:return OPEN_EXISTING;}}
-LONG NtCreateFileImpl(HANDLE*out,uint32_t access,const void*oa,GuestIoStatusBlock*io,uint32_t attrs,uint32_t share,uint32_t disposition,uint32_t options){
-    if(!out||!oa)return LONG(0xC000000Du);
-    std::wstring path=TranslateXboxObjectPath(oa);if(path.empty())return LONG(0xC0000033u);
-    DWORD flags=attrs?attrs:FILE_ATTRIBUTE_NORMAL;
-    if(options&1)flags|=FILE_FLAG_BACKUP_SEMANTICS;
+LONG NtCreateFileImpl(HANDLE* out,uint32_t access,GuestObjectAttributes* oa,GuestIoStatusBlock* io,const LARGE_INTEGER* allocationSize,uint32_t attrs,uint32_t share,uint32_t disposition,uint32_t options) {
+    if(!out||!oa||!oa->ObjectName)return LONG(0xC000000Du);
+    *out=nullptr;
+    if(oa->RootDirectory)return LONG(0xC00000BBu);
+    const std::wstring devicePath=TranslateXboxDevicePath(oa->ObjectName);
+    if(!devicePath.empty()&&XboxFsIsPathMounted(devicePath.c_str())){
+        // Provider ABI v1 supports opening existing files; creation and allocation changes need explicit callbacks.
+        if(allocationSize||disposition!=1u||(options&~1u))return LONG(0xC00000BBu);
+        XBOX_FS_FILE providerFile=nullptr;
+        LONG status=XboxFsOpen(devicePath.c_str(),access,share,&providerFile);
+        if(status!=0){if(io){io->Status=status;io->Information=0;}return status;}
+        HANDLE token=PublishFilesystemHandle(providerFile);
+        if(!token){XboxFsClose(providerFile);if(io){io->Status=LONG(0xC0000017u);io->Information=0;}return LONG(0xC0000017u);}
+        *out=token;if(io){io->Status=0;io->Information=1;}return 0;
+    }
+    std::wstring path=TranslateXboxPath(oa->ObjectName);if(path.empty())return LONG(0xC0000033u);
+    DWORD flags=attrs?attrs:FILE_ATTRIBUTE_NORMAL;if(options&1)flags|=FILE_FLAG_BACKUP_SEMANTICS;
     HANDLE h=CreateFileW(path.c_str(),FileAccess(access),((share&1)?FILE_SHARE_READ:0)|((share&2)?FILE_SHARE_WRITE:0)|((share&4)?FILE_SHARE_DELETE:0),nullptr,FileDisposition(disposition),flags,nullptr);
     if(h==INVALID_HANDLE_VALUE){DWORD e=GetLastError();if(io){io->Status=LONG(0xC0000001u);io->Information=0;}return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND?LONG(0xC0000034u):e==ERROR_ACCESS_DENIED?LONG(0xC0000022u):LONG(0xC0000001u);}
     *out=h;if(io){io->Status=0;io->Information=1;}return 0;
 }
-extern "C" LONG __stdcall K_NtCreateFile(HANDLE*out,uint32_t access,const void*oa,GuestIoStatusBlock*io,const LARGE_INTEGER*,uint32_t attrs,uint32_t share,uint32_t disposition,uint32_t options){return NtCreateFileImpl(out,access,oa,io,attrs,share,disposition,options);}
-extern "C" LONG __stdcall K_NtOpenFile(HANDLE*out,uint32_t access,const void*oa,GuestIoStatusBlock*io,uint32_t share,uint32_t options){return NtCreateFileImpl(out,access,oa,io,FILE_ATTRIBUTE_NORMAL,share,1,options);}
+extern "C" LONG __stdcall K_NtCreateFile(HANDLE*out,uint32_t access,GuestObjectAttributes*oa,GuestIoStatusBlock*io,const LARGE_INTEGER* allocationSize,uint32_t attrs,uint32_t share,uint32_t disposition,uint32_t options){return NtCreateFileImpl(out,access,oa,io,allocationSize,attrs,share,disposition,options);}
+extern "C" LONG __stdcall K_NtOpenFile(HANDLE*out,uint32_t access,GuestObjectAttributes*oa,GuestIoStatusBlock*io,uint32_t share,uint32_t options){return NtCreateFileImpl(out,access,oa,io,nullptr,FILE_ATTRIBUTE_NORMAL,share,1,options);}
+
+#pragma pack(push, 4)
+struct GuestAnsiStringIo { USHORT Length; USHORT MaximumLength; char* Buffer; };
+struct GuestObjectAttributesIo { HANDLE RootDirectory; GuestAnsiStringIo* ObjectName; ULONG Attributes; };
+#pragma pack(pop)
+static_assert(sizeof(GuestAnsiStringIo) == 8, "Xbox ANSI_STRING x86 layout");
+static_assert(sizeof(GuestObjectAttributesIo) == 12, "Xbox OBJECT_ATTRIBUTES x86 layout");
+extern "C" LONG __stdcall K_NtQueryInformationFile(
+    HANDLE, GuestIoStatusBlock*, void*, ULONG, ULONG);
+extern "C" LONG __stdcall K_NtQueryVolumeInformationFile(
+    HANDLE, GuestIoStatusBlock*, void*, ULONG, ULONG);
+
+extern "C" LONG __stdcall K_IoCreateFile(
+    HANDLE* fileHandle, ACCESS_MASK desiredAccess,
+    GuestObjectAttributesIo* objectAttributes, GuestIoStatusBlock* ioStatus,
+    const LARGE_INTEGER* allocationSize, ULONG fileAttributes,
+    ULONG shareAccess, ULONG disposition, ULONG createOptions, ULONG options) {
+    if (!fileHandle || !objectAttributes || !objectAttributes->ObjectName ||
+        !ioStatus)
+        return LONG(0xC000000Du);
+    *fileHandle = nullptr;
+    if (objectAttributes->RootDirectory || allocationSize || options != 0)
+        return LONG(0xC00000BBu);
+    const GuestAnsiStringIo* ansi = objectAttributes->ObjectName;
+    if (!ansi->Buffer || !ansi->Length || ansi->Length > ansi->MaximumLength)
+        return LONG(0xC000000Du);
+    // Xbox OBJECT_ATTRIBUTES carries an ANSI_STRING here, matching the
+    // NtCreateFile provider above. Keep the original byte string and let
+    // TranslateXboxPath perform the single, validated code-page conversion.
+    GuestAnsiString convertedName{};
+    convertedName.Length = ansi->Length;
+    convertedName.MaximumLength = ansi->MaximumLength;
+    convertedName.Buffer = ansi->Buffer;
+    GuestObjectAttributes converted{};
+    converted.RootDirectory = objectAttributes->RootDirectory;
+    converted.ObjectName = &convertedName;
+    converted.Attributes = objectAttributes->Attributes;
+    return NtCreateFileImpl(fileHandle, desiredAccess, &converted, ioStatus,
+                            allocationSize, fileAttributes, shareAccess, disposition,
+                            createOptions);
+}
+
+extern "C" LONG __stdcall K_IoQueryFileInformation(
+    void* fileObject, ULONG informationClass, ULONG length,
+    void* information, ULONG* returnedLength) {
+    if (returnedLength) *returnedLength = 0;
+    if (!fileObject || !information) return LONG(0xC000000Du);
+    GuestIoStatusBlock io{};
+    const LONG status = K_NtQueryInformationFile(
+        reinterpret_cast<HANDLE>(fileObject), &io, information, length,
+        informationClass);
+    if (returnedLength && status == 0) *returnedLength = io.Information;
+    return status;
+}
+extern "C" LONG __stdcall K_IoQueryVolumeInformation(
+    void* fileObject, ULONG informationClass, ULONG length,
+    void* information, ULONG* returnedLength) {
+    if (returnedLength) *returnedLength = 0;
+    if (!fileObject || !information) return LONG(0xC000000Du);
+    GuestIoStatusBlock io{};
+    const LONG status = K_NtQueryVolumeInformationFile(
+        reinterpret_cast<HANDLE>(fileObject), &io, information, length,
+        informationClass);
+    if (returnedLength && status == 0) *returnedLength = io.Information;
+    return status;
+}
 struct GuestFileNetworkOpenInformation {
     LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
     LARGE_INTEGER AllocationSize, EndOfFile;
@@ -692,9 +788,27 @@ static LARGE_INTEGER FileTimeToLarge(const FILETIME& value) {
     return result;
 }
 extern "C" LONG __stdcall K_NtQueryFullAttributesFile(
-    const void* oa, GuestFileNetworkOpenInformation* out) {
-    if (!oa || !out) return LONG(0xC000000Du);
-    const std::wstring path = TranslateXboxObjectPath(oa);
+    GuestObjectAttributes* oa, GuestFileNetworkOpenInformation* out) {
+    if (!oa || !oa->ObjectName || !out)
+        return LONG(0xC000000Du);
+    if (oa->RootDirectory) return LONG(0xC00000BBu);
+    const std::wstring devicePath = TranslateXboxDevicePath(oa->ObjectName);
+    if (!devicePath.empty() && XboxFsIsPathMounted(devicePath.c_str())) {
+        XBOX_FS_FILE file = nullptr;
+        LONG status = XboxFsOpen(devicePath.c_str(), 0, 7, &file);
+        if (status != 0) return status;
+        XBOX_FS_FILE_INFO info{};
+        status = XboxFsQueryInformation(file, &info);
+        XboxFsClose(file);
+        if (status != 0) return status;
+        GuestFileNetworkOpenInformation value{};
+        value.AllocationSize.QuadPart = LONGLONG(info.allocationSize);
+        value.EndOfFile.QuadPart = LONGLONG(info.size);
+        value.FileAttributes = info.attributes;
+        *out = value;
+        return 0;
+    }
+    const std::wstring path = TranslateXboxPath(oa->ObjectName);
     if (path.empty()) return LONG(0xC0000033u);
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
@@ -727,9 +841,12 @@ extern "C" void __stdcall K_RtlCaptureContext(CONTEXT* context) {
     if (context) RtlCaptureContext(context);
 }
 
-extern "C" LONG __stdcall K_NtDeleteFile(const void* oa) {
-    if (!oa) return LONG(0xC000000Du);
-    const std::wstring path = TranslateXboxObjectPath(oa);
+extern "C" LONG __stdcall K_NtDeleteFile(GuestObjectAttributes* oa) {
+    if (!oa || !oa->ObjectName) return LONG(0xC000000Du);
+    if (oa->RootDirectory) return LONG(0xC00000BBu);
+    const std::wstring devicePath = TranslateXboxDevicePath(oa->ObjectName);
+    if (!devicePath.empty() && XboxFsIsPathMounted(devicePath.c_str())) return LONG(0xC00000BBu);
+    const std::wstring path = TranslateXboxPath(oa->ObjectName);
     if (path.empty()) return LONG(0xC0000033u);
     if (DeleteFileW(path.c_str())) return 0;
     const DWORD error = GetLastError();
@@ -739,17 +856,37 @@ extern "C" LONG __stdcall K_NtDeleteFile(const void* oa) {
     if (error == ERROR_DIRECTORY) return LONG(0xC0000103u);
     return LONG(0xC0000001u);
 }
-extern "C" LONG __stdcall K_NtReadFile(HANDLE h,HANDLE event,void*,void*,GuestIoStatusBlock*io,void*buffer,uint32_t length,const LARGE_INTEGER*offset,uint32_t*){
+extern "C" LONG __stdcall K_NtReadFile(HANDLE h,HANDLE event,void* apcRoutine,void* apcContext,GuestIoStatusBlock*io,void*buffer,uint32_t length,const LARGE_INTEGER*offset,uint32_t*){
+    if(auto file=FindFilesystemHandle(h)){
+        if(apcRoutine||apcContext)return LONG(0xC00000BBu);
+        if(!buffer&&length)return LONG(0xC000000Du);
+        std::lock_guard<std::mutex> lock(file->mutex);if(file->closed)return LONG(0xC0000008u);
+        if(offset&&offset->QuadPart<0)return LONG(0xC000000Du);
+        const ULONGLONG start=offset?ULONGLONG(offset->QuadPart):file->currentOffset;
+        ULONG transferred=0;LONG status=XboxFsRead(file->file,start,buffer,length,&transferred);
+        if(status==0)file->currentOffset=start+transferred;
+        if(io){io->Status=status;io->Information=transferred;}if(event&&status==0)SetEvent(event);return status;
+    }
     if(offset){LARGE_INTEGER p=*offset;if(!SetFilePointerEx(h,p,nullptr,FILE_BEGIN))return LONG(0xC0000001u);}
     DWORD read=0;if(!ReadFile(h,buffer,length,&read,nullptr)){if(io){io->Status=LONG(0xC0000001u);io->Information=0;}return LONG(0xC0000001u);}
     if(io){io->Status=read?0:LONG(0xC0000011u);io->Information=read;}if(event)SetEvent(event);return read?0:LONG(0xC0000011u);
 }
-extern "C" LONG __stdcall K_NtWriteFile(HANDLE h,HANDLE event,void*,void*,GuestIoStatusBlock*io,const void*buffer,uint32_t length,const LARGE_INTEGER*offset,uint32_t*){
+extern "C" LONG __stdcall K_NtWriteFile(HANDLE h,HANDLE event,void* apcRoutine,void* apcContext,GuestIoStatusBlock*io,const void*buffer,uint32_t length,const LARGE_INTEGER*offset,uint32_t*){
+    if(auto file=FindFilesystemHandle(h)){
+        if(apcRoutine||apcContext)return LONG(0xC00000BBu);
+        if(!buffer&&length)return LONG(0xC000000Du);
+        std::lock_guard<std::mutex> lock(file->mutex);if(file->closed)return LONG(0xC0000008u);
+        if(offset&&offset->QuadPart<0)return LONG(0xC000000Du);
+        const ULONGLONG start=offset?ULONGLONG(offset->QuadPart):file->currentOffset;
+        ULONG transferred=0;LONG status=XboxFsWrite(file->file,start,buffer,length,&transferred);
+        if(status==0)file->currentOffset=start+transferred;
+        if(io){io->Status=status;io->Information=transferred;}if(event&&status==0)SetEvent(event);return status;
+    }
     if(offset){LARGE_INTEGER p=*offset;if(!SetFilePointerEx(h,p,nullptr,FILE_BEGIN))return LONG(0xC0000001u);}
     DWORD written=0;if(!WriteFile(h,buffer,length,&written,nullptr)){if(io){io->Status=LONG(0xC0000001u);io->Information=0;}return LONG(0xC0000001u);}
     if(io){io->Status=0;io->Information=written;}if(event)SetEvent(event);return 0;
 }
-extern "C" LONG __stdcall K_NtFlushBuffersFile(HANDLE h,GuestIoStatusBlock*io){BOOL ok=FlushFileBuffers(h);if(io){io->Status=ok?0:LONG(0xC0000001u);io->Information=0;}return ok?0:LONG(0xC0000001u);}
+extern "C" LONG __stdcall K_NtFlushBuffersFile(HANDLE h,GuestIoStatusBlock*io){if(FindFilesystemHandle(h)){if(io){io->Status=LONG(0xC00000BBu);io->Information=0;}return LONG(0xC00000BBu);}BOOL ok=FlushFileBuffers(h);if(io){io->Status=ok?0:LONG(0xC0000001u);io->Information=0;}return ok?0:LONG(0xC0000001u);}
 
 // NT FILE_INFORMATION_CLASS values used by retail Xbox titles.
 struct GuestFileBasicInformation {
@@ -780,6 +917,24 @@ static LONG FileStatusFromWin32(DWORD e) {
 extern "C" LONG __stdcall K_NtQueryInformationFile(HANDLE h, GuestIoStatusBlock* io,
                                                        void* out, ULONG length, ULONG infoClass) {
     if (!h || h == INVALID_HANDLE_VALUE || !out) return LONG(0xC000000Du);
+    if(auto file=FindFilesystemHandle(h)){
+        std::lock_guard<std::mutex> lock(file->mutex);if(file->closed)return LONG(0xC0000008u);
+        XBOX_FS_FILE_INFO info{};LONG status=XboxFsQueryInformation(file->file,&info);
+        if(status!=0){if(io){io->Status=status;io->Information=0;}return status;}
+        if(infoClass==4){
+            if(length<sizeof(GuestFileBasicInformation))return LONG(0xC0000004u);
+            GuestFileBasicInformation value{};value.FileAttributes=info.attributes;
+            std::memcpy(out,&value,sizeof(value));if(io){io->Status=0;io->Information=sizeof(value);}return 0;
+        }
+        if(infoClass==5){
+            if(length<sizeof(GuestFileStandardInformation))return LONG(0xC0000004u);
+            GuestFileStandardInformation value{};value.AllocationSize.QuadPart=LONGLONG(info.allocationSize);
+            value.EndOfFile.QuadPart=LONGLONG(info.size);value.NumberOfLinks=1;
+            value.Directory=(info.attributes&FILE_ATTRIBUTE_DIRECTORY)?TRUE:FALSE;
+            std::memcpy(out,&value,sizeof(value));if(io){io->Status=0;io->Information=sizeof(value);}return 0;
+        }
+        return LONG(0xC00000BBu);
+    }
     ULONG required = 0;
     switch (infoClass) {
     case 4: required = sizeof(GuestFileBasicInformation); break;
@@ -831,6 +986,14 @@ extern "C" LONG __stdcall K_NtQueryInformationFile(HANDLE h, GuestIoStatusBlock*
 extern "C" LONG __stdcall K_NtSetInformationFile(HANDLE h, GuestIoStatusBlock* io,
                                                      void* in, ULONG length, ULONG infoClass) {
     if (!h || h == INVALID_HANDLE_VALUE || !in) return LONG(0xC000000Du);
+    if(auto file=FindFilesystemHandle(h)){
+        std::lock_guard<std::mutex> lock(file->mutex);if(file->closed)return LONG(0xC0000008u);
+        if(infoClass!=14)return LONG(0xC00000BBu);
+        if(length<sizeof(GuestFilePositionInformation))return LONG(0xC0000004u);
+        const LONGLONG position=static_cast<GuestFilePositionInformation*>(in)->CurrentByteOffset.QuadPart;
+        if(position<0)return LONG(0xC000000Du);
+        file->currentOffset=ULONGLONG(position);if(io){io->Status=0;io->Information=0;}return 0;
+    }
     BOOL ok=FALSE;
     if(infoClass==4) {
         if(length<sizeof(GuestFileBasicInformation)) return LONG(0xC0000004u);
@@ -864,6 +1027,7 @@ extern "C" LONG __stdcall K_NtSetInformationFile(HANDLE h, GuestIoStatusBlock* i
 }
 extern "C" LONG __stdcall K_NtQueryVolumeInformationFile(
     HANDLE h, GuestIoStatusBlock* io, void* out, ULONG length, ULONG infoClass) {
+    if (FindFilesystemHandle(h)) { if (io) { io->Status = LONG(0xC00000BBu); io->Information = 0; } return LONG(0xC00000BBu); }
     constexpr LONG statusInvalidParameter = LONG(0xC000000Du);
     constexpr LONG statusInfoLengthMismatch = LONG(0xC0000004u);
     constexpr LONG statusBufferOverflow = LONG(0x80000005u);
@@ -964,22 +1128,47 @@ extern "C" LONG __stdcall K_NtQueryVolumeInformationFile(
     return 0;
 }
 
-extern "C" LONG __stdcall K_NtClose(HANDLE h){CloseGuestDirectorySearch(h);return CloseHandle(h)?0:LONG(0xC0000008u);}
-extern "C" LONG __stdcall K_NtCreateEvent(HANDLE*out,ACCESS_MASK,void*,uint32_t type,BOOL initial){
-    if(!out)return LONG(0xC000000Du);HANDLE h=CreateEventW(nullptr,type==0,initial,nullptr);if(!h)return LONG(0xC0000001u);*out=h;return 0;
+extern "C" LONG __stdcall K_NtClose(HANDLE h) {
+    if(CloseFilesystemHandle(h))return 0;
+    CloseGuestDirectorySearch(h);
+    if (XboxKernelCloseObjectHandle(h)) return 0;
+    XboxKernelForgetThreadHandle(h);
+    return CloseHandle(h) ? 0 : LONG(0xC0000008u);
 }
-extern "C" LONG __stdcall K_NtSetEvent(HANDLE h,LONG*previous){if(previous)*previous=0;return SetEvent(h)?0:LONG(0xC0000008u);}
-extern "C" LONG __stdcall K_NtClearEvent(HANDLE h){return ResetEvent(h)?0:LONG(0xC0000008u);}
+using NtCreateEventFn = LONG (NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ULONG, BOOLEAN);
+using NtSetEventFn = LONG (NTAPI*)(HANDLE, PLONG);
+using NtResetEventFn = LONG (NTAPI*)(HANDLE, PLONG);
+extern "C" LONG __stdcall K_NtCreateEvent(HANDLE*out,ACCESS_MASK access,void* attributes,uint32_t type,BOOL initial){
+    if(!out)return LONG(0xC000000Du);
+    static const NtCreateEventFn create = ResolveNtService<NtCreateEventFn>("NtCreateEvent");
+    if (create) return create(out, access, nullptr, type, initial ? TRUE : FALSE);
+    HANDLE h=CreateEventW(nullptr,type==0,initial,nullptr);if(!h)return LONG(0xC0000001u);*out=h;return 0;
+}
+extern "C" LONG __stdcall K_NtSetEvent(HANDLE h,LONG*previous){
+    static const NtSetEventFn set = ResolveNtService<NtSetEventFn>("NtSetEvent");
+    if (set) return set(h, previous);
+    if(previous)*previous=0;return SetEvent(h)?0:LONG(0xC0000008u);
+}
+extern "C" LONG __stdcall K_NtClearEvent(HANDLE h){
+    static const NtResetEventFn reset = ResolveNtService<NtResetEventFn>("NtResetEvent");
+    if (reset) return reset(h, nullptr);
+    return ResetEvent(h)?0:LONG(0xC0000008u);
+}
+using NtWaitForSingleObjectFn = LONG (NTAPI*)(HANDLE, BOOLEAN, PLARGE_INTEGER);
+using NtWaitForMultipleObjectsFn = LONG (NTAPI*)(ULONG, HANDLE*, ULONG, BOOLEAN, PLARGE_INTEGER);
+using NtSignalAndWaitForSingleObjectFn = LONG (NTAPI*)(HANDLE, HANDLE, BOOLEAN, PLARGE_INTEGER);
 extern "C" LONG __stdcall K_NtWaitForSingleObject(HANDLE h, BOOL alertable, const LARGE_INTEGER* timeout) {
     if (!h || h == INVALID_HANDLE_VALUE) return LONG(0xC0000008u);
+    static const NtWaitForSingleObjectFn wait =
+        ResolveNtService<NtWaitForSingleObjectFn>("NtWaitForSingleObject");
+    if (wait) return wait(h, alertable ? TRUE : FALSE,
+                          const_cast<PLARGE_INTEGER>(timeout));
     const DWORD result = WaitForSingleObjectEx(h, KernelTimeout(timeout), alertable ? TRUE : FALSE);
     if (result == WAIT_OBJECT_0) return 0;
     if (result == WAIT_TIMEOUT) return LONG(0x00000102u);
-    if (result == WAIT_IO_COMPLETION) return LONG(0x000000C0u); // STATUS_USER_APC
+    if (result == WAIT_IO_COMPLETION) return LONG(0x000000C0u);
     return LONG(0xC0000008u);
 }
-struct GuestAnsiString { USHORT Length,MaximumLength; char* Buffer; };
-
 struct GuestFileDirectoryInformation {
     ULONG NextEntryOffset;
     ULONG FileIndex;
@@ -991,6 +1180,14 @@ struct GuestFileDirectoryInformation {
 };
 static_assert(offsetof(GuestFileDirectoryInformation, FileName) == 64,
               "Xbox FILE_DIRECTORY_INFORMATION filename offset must be 0x40");
+struct GuestFileNamesInformation {
+    ULONG NextEntryOffset;
+    ULONG FileIndex;
+    ULONG FileNameLength;
+    CHAR FileName[1];
+};
+static_assert(offsetof(GuestFileNamesInformation, FileName) == 12,
+              "Xbox FILE_NAMES_INFORMATION filename offset must be 0x0C");
 static bool SkipDotDirectoryEntries(HANDLE search, WIN32_FIND_DATAW& data) {
     while (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) {
         if (!FindNextFileW(search, &data)) return false;
@@ -1011,8 +1208,15 @@ extern "C" LONG __stdcall K_NtQueryDirectoryFile(
     constexpr LONG statusNoMoreFiles = LONG(0x80000006u);
     constexpr LONG statusBufferOverflow = LONG(0x80000005u);
     if (!file || file == INVALID_HANDLE_VALUE) return SetDirectoryIoStatus(io, statusInvalidHandle);
-    if (!information || informationClass != 1 || length < 64)
-        return SetDirectoryIoStatus(io, informationClass != 1 ? LONG(0xC0000003u) : statusInvalidParameter);
+    if (FindFilesystemHandle(file)) return SetDirectoryIoStatus(io, statusNotSupported);
+    if (!information) return SetDirectoryIoStatus(io, statusInvalidParameter);
+    if (informationClass != 1 && informationClass != 12)
+        return SetDirectoryIoStatus(io, LONG(0xC0000003u)); // STATUS_INVALID_INFO_CLASS
+    const ULONG minimumLength = informationClass == 1
+        ? static_cast<ULONG>(offsetof(GuestFileDirectoryInformation, FileName))
+        : static_cast<ULONG>(offsetof(GuestFileNamesInformation, FileName));
+    if (length < minimumLength)
+        return SetDirectoryIoStatus(io, statusInvalidParameter);
     if (apcRoutine) return SetDirectoryIoStatus(io, statusNotSupported);
     if (fileMask && ((fileMask->Length && !fileMask->Buffer) ||
                      fileMask->Length > fileMask->MaximumLength))
@@ -1079,29 +1283,112 @@ extern "C" LONG __stdcall K_NtQueryDirectoryFile(
     const size_t nameChars = wcslen(state.current.cFileName);
     const int nameBytes = nameChars ? WideCharToMultiByte(CP_ACP, 0, state.current.cFileName,
         static_cast<int>(nameChars), nullptr, 0, nullptr, nullptr) : 0;
-    if (nameBytes < 0) return SetDirectoryIoStatus(io, LONG(0xC0000001u));
-    const size_t required = offsetof(GuestFileDirectoryInformation, FileName) + static_cast<size_t>(nameBytes);
+    if (nameChars && nameBytes <= 0) return SetDirectoryIoStatus(io, LONG(0xC0000001u));
+    const size_t filenameOffset = informationClass == 1
+        ? offsetof(GuestFileDirectoryInformation, FileName)
+        : offsetof(GuestFileNamesInformation, FileName);
+    const size_t required = filenameOffset + static_cast<size_t>(nameBytes);
     if (required > length) return SetDirectoryIoStatus(io, statusBufferOverflow, static_cast<ULONG>(required));
 
-    auto* out = static_cast<GuestFileDirectoryInformation*>(information);
-    std::memset(out, 0, required);
-    out->CreationTime = FileTimeToLarge(state.current.ftCreationTime);
-    out->LastAccessTime = FileTimeToLarge(state.current.ftLastAccessTime);
-    out->LastWriteTime = FileTimeToLarge(state.current.ftLastWriteTime);
-    out->ChangeTime = out->LastWriteTime;
-    ULARGE_INTEGER size{};
-    size.HighPart = state.current.nFileSizeHigh;
-    size.LowPart = state.current.nFileSizeLow;
-    out->EndOfFile.QuadPart = static_cast<LONGLONG>(size.QuadPart);
-    out->AllocationSize = out->EndOfFile;
-    out->FileAttributes = state.current.dwFileAttributes;
-    out->FileNameLength = static_cast<ULONG>(nameBytes);
-    if (nameBytes && !WideCharToMultiByte(CP_ACP, 0, state.current.cFileName,
-        static_cast<int>(nameChars), out->FileName, nameBytes, nullptr, nullptr))
-        return SetDirectoryIoStatus(io, LONG(0xC0000001u));
+    if (informationClass == 1) {
+        auto* out = static_cast<GuestFileDirectoryInformation*>(information);
+        std::memset(out, 0, required);
+        out->CreationTime = FileTimeToLarge(state.current.ftCreationTime);
+        out->LastAccessTime = FileTimeToLarge(state.current.ftLastAccessTime);
+        out->LastWriteTime = FileTimeToLarge(state.current.ftLastWriteTime);
+        out->ChangeTime = out->LastWriteTime;
+        ULARGE_INTEGER size{};
+        size.HighPart = state.current.nFileSizeHigh;
+        size.LowPart = state.current.nFileSizeLow;
+        out->EndOfFile.QuadPart = static_cast<LONGLONG>(size.QuadPart);
+        out->AllocationSize = out->EndOfFile;
+        out->FileAttributes = state.current.dwFileAttributes;
+        out->FileNameLength = static_cast<ULONG>(nameBytes);
+        if (nameBytes && !WideCharToMultiByte(CP_ACP, 0, state.current.cFileName,
+            static_cast<int>(nameChars), out->FileName, nameBytes, nullptr, nullptr))
+            return SetDirectoryIoStatus(io, LONG(0xC0000001u));
+    } else {
+        auto* out = static_cast<GuestFileNamesInformation*>(information);
+        std::memset(out, 0, required);
+        out->NextEntryOffset = 0;
+        out->FileIndex = 0; // The host FindFirstFile API does not expose Xbox file indices.
+        out->FileNameLength = static_cast<ULONG>(nameBytes);
+        if (nameBytes && !WideCharToMultiByte(CP_ACP, 0, state.current.cFileName,
+            static_cast<int>(nameChars), out->FileName, nameBytes, nullptr, nullptr))
+            return SetDirectoryIoStatus(io, LONG(0xC0000001u));
+    }
     state.currentValid = false;
     if (event) SetEvent(event);
     return SetDirectoryIoStatus(io, 0, static_cast<ULONG>(required));
+}
+
+
+static LONG NtControlFileImpl(HANDLE file, HANDLE event, void* apcRoutine,
+    GuestIoStatusBlock* io, ULONG controlCode, void* inputBuffer,
+    ULONG inputLength, void* outputBuffer, ULONG outputLength, bool filesystemControl) {
+    constexpr LONG statusInvalidParameter = LONG(0xC000000Du);
+    constexpr LONG statusInvalidHandle = LONG(0xC0000008u);
+    constexpr LONG statusNotSupported = LONG(0xC00000BBu);
+    if (!io) return statusInvalidParameter;
+    if (!file || file == INVALID_HANDLE_VALUE)
+        return SetDirectoryIoStatus(io, statusInvalidHandle);
+    if (apcRoutine) return SetDirectoryIoStatus(io, statusNotSupported);
+    if ((inputLength && !inputBuffer) || (outputLength && !outputBuffer))
+        return SetDirectoryIoStatus(io, statusInvalidParameter);
+
+    if (filesystemControl) {
+        using NativeNtFsControlFile = LONG (NTAPI*)(HANDLE, HANDLE, void*, void*,
+            GuestIoStatusBlock*, ULONG, void*, ULONG, void*, ULONG);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        auto native = ntdll ? reinterpret_cast<NativeNtFsControlFile>(
+            GetProcAddress(ntdll, "NtFsControlFile")) : nullptr;
+        if (!native) return SetDirectoryIoStatus(io, statusNotSupported);
+        // The guest APC routine is not a host APC thunk; asynchronous APC delivery
+        // is owned by the threading provider. Synchronous FSCTLs use the native
+        // host filesystem path and its IO_STATUS_BLOCK/event completion semantics.
+        return native(file, event, nullptr, nullptr, io, controlCode,
+            inputBuffer, inputLength, outputBuffer, outputLength);
+    }
+
+    DWORD bytesReturned = 0;
+    const BOOL succeeded = DeviceIoControl(file, controlCode, inputBuffer,
+        inputLength, outputBuffer, outputLength, &bytesReturned, nullptr);
+    const DWORD error = succeeded ? ERROR_SUCCESS : GetLastError();
+    LONG status = 0;
+    if (!succeeded) {
+        switch (error) {
+        case ERROR_INVALID_HANDLE: status = statusInvalidHandle; break;
+        case ERROR_INVALID_PARAMETER: status = statusInvalidParameter; break;
+        case ERROR_ACCESS_DENIED: status = LONG(0xC0000022u); break;
+        case ERROR_INVALID_FUNCTION: status = LONG(0xC0000010u); break; // STATUS_INVALID_DEVICE_REQUEST
+        case ERROR_NOT_SUPPORTED: status = statusNotSupported; break;
+        case ERROR_INSUFFICIENT_BUFFER: status = LONG(0xC0000023u); break; // STATUS_BUFFER_TOO_SMALL
+        case ERROR_MORE_DATA: status = LONG(0x80000005u); break; // STATUS_BUFFER_OVERFLOW
+        case ERROR_NOACCESS: status = LONG(0xC0000005u); break; // STATUS_ACCESS_VIOLATION
+        case ERROR_NOT_READY: status = LONG(0xC00000A3u); break; // STATUS_DEVICE_NOT_READY
+        case ERROR_IO_DEVICE: status = LONG(0xC0000185u); break; // STATUS_IO_DEVICE_ERROR
+        default: status = LONG(0xC0000001u); break; // STATUS_UNSUCCESSFUL
+        }
+    }
+    const LONG result = SetDirectoryIoStatus(io, status, bytesReturned);
+    if (event) SetEvent(event);
+    return result;
+}
+
+extern "C" LONG __stdcall K_NtDeviceIoControlFile(HANDLE file, HANDLE event,
+    void* apcRoutine, void* apcContext, GuestIoStatusBlock* io, ULONG controlCode,
+    void* inputBuffer, ULONG inputLength, void* outputBuffer, ULONG outputLength) {
+    (void)apcContext;
+    return NtControlFileImpl(file, event, apcRoutine, io, controlCode,
+        inputBuffer, inputLength, outputBuffer, outputLength, false);
+}
+
+extern "C" LONG __stdcall K_NtFsControlFile(HANDLE file, HANDLE event,
+    void* apcRoutine, void* apcContext, GuestIoStatusBlock* io, ULONG controlCode,
+    void* inputBuffer, ULONG inputLength, void* outputBuffer, ULONG outputLength) {
+    (void)apcContext;
+    return NtControlFileImpl(file, event, apcRoutine, io, controlCode,
+        inputBuffer, inputLength, outputBuffer, outputLength, true);
 }
 
 
@@ -1413,28 +1700,12 @@ extern "C" uint16_t __fastcall K_RtlUshortByteSwap(uint16_t v){return _byteswap_
 extern "C" void __stdcall K_DbgBreakPoint(){DebugBreak();}
 extern "C" void __stdcall K_DbgBreakPointWithStatus(uint32_t){DebugBreak();}
 extern "C" uint32_t __cdecl K_DbgPrint(const char*fmt,...){char b[1024];va_list a;va_start(a,fmt);int n=vsnprintf_s(b,sizeof(b),_TRUNCATE,fmt,a);va_end(a);OutputDebugStringA(b);return n<0?0:uint32_t(n);}
-extern "C" LONG __stdcall K_NtAllocateVirtualMemory(void** base, ULONG_PTR, SIZE_T* size, ULONG type, ULONG protect) {
-    if (!base || !size || !*size) return LONG(0xC000000Du);
-    void* p = VirtualAlloc(*base, *size, type, protect);
-    if (!p) return LONG(0xC0000017u);
-    *base = p;
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(p, &info, sizeof(info))) *size = info.RegionSize;
-    return 0;
-}
-extern "C" LONG __stdcall K_NtProtectVirtualMemory(void** base,SIZE_T* size,ULONG protect,ULONG* oldProtect){
-    if(!base||!*base||!size||!*size)return LONG(0xC000000Du);DWORD old=0;
-    if(!VirtualProtect(*base,*size,protect,&old))return LONG(0xC000000Du);
-    if(oldProtect)*oldProtect=old;return 0;
-}
-extern "C" LONG __stdcall K_NtQueryVirtualMemory(void* base,ULONG infoClass,void* out,ULONG length,ULONG* returned){
-    if(infoClass!=0||!base||!out)return LONG(0xC0000003u);
-    MEMORY_BASIC_INFORMATION info{};SIZE_T n=VirtualQuery(base,&info,sizeof(info));if(!n)return LONG(0xC000000Du);
-    if(returned)*returned=ULONG(n);if(length<sizeof(info))return LONG(0xC0000023u);
-    std::memcpy(out,&info,sizeof(info));return 0;
-}
-extern "C" LONG __stdcall K_NtCreateSemaphore(HANDLE* out, ACCESS_MASK, void*, LONG initial, LONG maximum){
+using NtCreateSemaphoreFn = LONG (NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, LONG, LONG);
+using NtReleaseSemaphoreFn = LONG (NTAPI*)(HANDLE, LONG, PLONG);
+extern "C" LONG __stdcall K_NtCreateSemaphore(HANDLE* out, ACCESS_MASK access, void* attributes, LONG initial, LONG maximum){
     if(!out||maximum<=0||initial<0||initial>maximum)return LONG(0xC000000Du);
+    static const NtCreateSemaphoreFn create = ResolveNtService<NtCreateSemaphoreFn>("NtCreateSemaphore");
+    if (create) return create(out, access, nullptr, initial, maximum);
     HANDLE h=CreateSemaphoreW(nullptr,initial,maximum,nullptr);if(!h)return LONG(0xC0000017u);*out=h;return 0;
 }
 
@@ -1464,12 +1735,22 @@ extern "C" LONG __stdcall K_NtQueryTimer(HANDLE timer, ULONG infoClass, void* in
     return QueryNativeObject(timer, infoClass, info, length, returnLength, "NtQueryTimer");
 }
 extern "C" LONG __stdcall K_NtReleaseSemaphore(HANDLE h,LONG count,LONG* previous){
-    if(count<=0)return LONG(0xC000000Du);LONG p=0;BOOL ok=ReleaseSemaphore(h,count,&p);if(ok&&previous)*previous=p;return ok?0:LONG(0xC0000008u);
+    if(count<=0)return LONG(0xC000000Du);
+    static const NtReleaseSemaphoreFn release = ResolveNtService<NtReleaseSemaphoreFn>("NtReleaseSemaphore");
+    if (release) return release(h, count, previous);
+    LONG p=0;BOOL ok=ReleaseSemaphore(h,count,&p);if(ok&&previous)*previous=p;return ok?0:LONG(0xC0000008u);
 }
 extern "C" LONG __stdcall K_NtWaitForMultipleObjects(ULONG count, const HANDLE* handles, ULONG waitType, BOOL alertable, const LARGE_INTEGER* timeout, void*) {
     if (!handles || !count || count > MAXIMUM_WAIT_OBJECTS || waitType > 1) return LONG(0xC000000Du);
     for (ULONG i = 0; i < count; ++i)
         if (!handles[i] || handles[i] == INVALID_HANDLE_VALUE) return LONG(0xC0000008u);
+    static const NtWaitForMultipleObjectsFn wait =
+        ResolveNtService<NtWaitForMultipleObjectsFn>("NtWaitForMultipleObjects");
+    if (wait) {
+        HANDLE* mutableHandles = const_cast<HANDLE*>(handles);
+        return wait(count, mutableHandles, waitType, alertable ? TRUE : FALSE,
+                    const_cast<PLARGE_INTEGER>(timeout));
+    }
     const DWORD result = WaitForMultipleObjectsEx(count, handles, waitType == 0,
                                                    KernelTimeout(timeout), alertable ? TRUE : FALSE);
     if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + count)
@@ -1482,49 +1763,32 @@ extern "C" LONG __stdcall K_NtWaitForMultipleObjects(ULONG count, const HANDLE* 
 extern "C" LONG __stdcall K_NtSignalAndWaitForSingleObject(HANDLE signal, HANDLE wait, BOOL alertable, const LARGE_INTEGER* timeout) {
     if (!signal || !wait || signal == INVALID_HANDLE_VALUE || wait == INVALID_HANDLE_VALUE)
         return LONG(0xC0000008u);
+    static const NtSignalAndWaitForSingleObjectFn signalAndWait =
+        ResolveNtService<NtSignalAndWaitForSingleObjectFn>("NtSignalAndWaitForSingleObject");
+    if (signalAndWait)
+        return signalAndWait(signal, wait, alertable ? TRUE : FALSE,
+                             const_cast<PLARGE_INTEGER>(timeout));
     const DWORD result = SignalObjectAndWait(signal, wait, KernelTimeout(timeout), alertable ? TRUE : FALSE);
     if (result == WAIT_OBJECT_0) return 0;
     if (result == WAIT_TIMEOUT) return LONG(0x00000102u);
     if (result == WAIT_IO_COMPLETION) return LONG(0x000000C0u);
     return LONG(0xC0000008u);
 }
-extern "C" LONG __stdcall K_NtFreeVirtualMemory(void** base, SIZE_T* size, ULONG type) {
-    if (!base || !*base) return LONG(0xC000000Du);
-    SIZE_T n = size ? *size : 0;
-    if (!VirtualFree(*base, n, type)) return LONG(0xC000000Du);
-    if (type & MEM_RELEASE) { *base = nullptr; if (size) *size = 0; }
-    return 0;
-}
-
-
-struct GuestClientId { HANDLE UniqueProcess; HANDLE UniqueThread; };
-extern "C" LONG __stdcall K_PsCreateSystemThread(HANDLE* threadHandle, ULONG, void*, HANDLE process,
-                                                   GuestClientId* clientId, LPTHREAD_START_ROUTINE start,
-                                                   void* context) {
-    if (!threadHandle || !start) return LONG(0xC000000Du);
-    if (process && process != GetCurrentProcess() && process != reinterpret_cast<HANDLE>(intptr_t(-1)))
-        return LONG(0xC000000Du);
-    DWORD threadId = 0;
-    HANDLE thread = CreateThread(nullptr, 0, start, context, 0, &threadId);
-    if (!thread) return LONG(0xC0000017u);
-    *threadHandle = thread;
-    if (clientId) {
-        clientId->UniqueProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
-        clientId->UniqueThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(threadId));
-    }
-    return 0;
-}
+// PsCreateSystemThread's five-argument Xbox ABI is implemented in thread_compat.cpp.
 extern "C" void __stdcall K_PsTerminateSystemThread(LONG status) { ExitThread(DWORD(status)); }
 extern "C" LONG __stdcall K_KeSuspendThread(HANDLE thread) {
+    thread = XboxKernelResolveThreadHandle(thread);
     DWORD previous = SuspendThread(thread);
     return previous == DWORD(-1) ? LONG(0xC0000008u) : LONG(previous);
 }
 extern "C" LONG __stdcall K_KeResumeThread(HANDLE thread) {
+    thread = XboxKernelResolveThreadHandle(thread);
     DWORD previous = ResumeThread(thread);
     return previous == DWORD(-1) ? LONG(0xC0000008u) : LONG(previous);
 }
 extern "C" LONG __stdcall K_KeAlertResumeThread(HANDLE thread) { return K_KeResumeThread(thread); }
 extern "C" LONG __stdcall K_KeSetPriorityThread(HANDLE thread, LONG priority) {
+    thread = XboxKernelResolveThreadHandle(thread);
     const int previous = GetThreadPriority(thread);
     if (previous == THREAD_PRIORITY_ERROR_RETURN) return LONG(0xC0000008u);
     const int mapped = priority >= 15 ? THREAD_PRIORITY_TIME_CRITICAL :
@@ -1536,12 +1800,15 @@ extern "C" LONG __stdcall K_KeSetPriorityThread(HANDLE thread, LONG priority) {
 extern "C" LONG __stdcall K_KeSetBasePriorityThread(HANDLE thread, LONG increment) {
     return K_KeSetPriorityThread(thread, increment);
 }
-extern "C" LONG __stdcall K_KeQueryBasePriorityThread(HANDLE) { return 0; }
+extern "C" LONG __stdcall K_KeQueryBasePriorityThread(HANDLE thread) {
+    return GetThreadPriority(XboxKernelResolveThreadHandle(thread));
+}
 extern "C" void __stdcall K_KeSetPriorityProcess(HANDLE process, LONG priority) {
     const DWORD cls = priority > 0 ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
     if (process) SetPriorityClass(process, cls);
 }
 extern "C" void __stdcall K_KeSetDisableBoostThread(HANDLE thread, BOOL disable) {
+    thread = XboxKernelResolveThreadHandle(thread);
     if (thread) SetThreadPriorityBoost(thread, disable);
 }
 extern "C" void __stdcall K_KeBoostPriorityThread(HANDLE) { /* Windows schedules runnable threads. */ }
@@ -1711,6 +1978,8 @@ extern "C" void __stdcall K_KeStallExecutionProcessor(uint32_t microseconds) {
     while (uint64_t(now.QuadPart - start.QuadPart) < target);
 }
 extern "C" LONG __stdcall K_NtYieldExecution() {
+    static const NtYieldExecutionFn yield = ResolveNtService<NtYieldExecutionFn>("NtYieldExecution");
+    if (yield) return yield();
     SwitchToThread();
     return 0;
 }
@@ -1808,9 +2077,9 @@ extern "C" void __stdcall K_RtlRip(const char* message, const char* file, ULONG 
 }
 extern "C" void __stdcall K_KeBugCheck(ULONG code) { ExitProcess(code); }
 extern "C" void __stdcall K_KeBugCheckEx(ULONG code, ULONG, ULONG, ULONG, ULONG) { ExitProcess(code); }
-extern "C" void __stdcall K_HalReturnToFirmware(ULONG) { ExitProcess(0); }
+extern "C" void __stdcall K_HalReturnToFirmware(ULONG) { XboxKernelInvokeShutdownNotifications(); ExitProcess(0); }
 extern "C" BOOL __stdcall K_HalIsResetOrShutdownPending() { return FALSE; }
-extern "C" void __stdcall K_HalInitiateShutdown() { ExitProcess(0); }
+extern "C" void __stdcall K_HalInitiateShutdown() { XboxKernelInvokeShutdownNotifications(); ExitProcess(0); }
 extern "C" ULONG __stdcall K_DbgPrompt(const char* prompt, char* response, ULONG length) {
     if (prompt) OutputDebugStringA(prompt);
     if (response && length) response[0] = 0;
@@ -1866,9 +2135,15 @@ extern "C" LONG __stdcall K_NtSetTimerEx(
     return status;
 }
 
-extern "C" LONG __stdcall K_NtCreateMutant(HANDLE* out, ACCESS_MASK, void*, BOOL initialOwner) {
+using NtCreateMutantFn = LONG (NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, BOOLEAN);
+extern "C" LONG __stdcall K_NtCreateMutant(HANDLE* out, ACCESS_MASK access, void* attributes) {
     if (!out) return LONG(0xC000000Du);
-    HANDLE h = CreateMutexW(nullptr, initialOwner, nullptr);
+    // Xbox ordinal 192 is NtCreateMutant@12: three stdcall arguments.
+    // The host NT implementation has a fourth InitialOwner parameter, which
+    // Xbox does not expose here; preserve the Xbox ABI and default to FALSE.
+    static const NtCreateMutantFn create = ResolveNtService<NtCreateMutantFn>("NtCreateMutant");
+    if (create) return create(out, access, nullptr, FALSE);
+    HANDLE h = CreateMutexW(nullptr, FALSE, nullptr);
     if (!h) return LONG(0xC0000017u);
     *out = h; return 0;
 }
@@ -1879,131 +2154,50 @@ extern "C" LONG __stdcall K_NtReleaseMutant(HANDLE mutant, LONG* previous) {
     if (previous) *previous = 1;
     return 0;
 }
-extern "C" LONG __stdcall K_NtCreateTimer(HANDLE* out, ACCESS_MASK, void*, ULONG type) {
+using NtCreateTimerFn = LONG (NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ULONG);
+extern "C" LONG __stdcall K_NtCreateTimer(HANDLE* out, ACCESS_MASK access, void* attributes, ULONG type) {
     if (!out) return LONG(0xC000000Du);
+    static const NtCreateTimerFn create = ResolveNtService<NtCreateTimerFn>("NtCreateTimer");
+    if (create) return create(out, access, nullptr, type);
     HANDLE h = CreateWaitableTimerW(nullptr, type == 0, nullptr);
     if (!h) return LONG(0xC0000017u);
     *out = h; return 0;
 }
 extern "C" LONG __stdcall K_NtSuspendThread(HANDLE thread, ULONG* previous) {
+    thread = XboxKernelResolveThreadHandle(thread);
     DWORD n = SuspendThread(thread);
     if (n == DWORD(-1)) return LONG(0xC0000008u);
     if (previous) *previous = n;
     return 0;
 }
 extern "C" LONG __stdcall K_NtResumeThread(HANDLE thread, ULONG* previous) {
+    thread = XboxKernelResolveThreadHandle(thread);
     DWORD n = ResumeThread(thread);
     if (n == DWORD(-1)) return LONG(0xC0000008u);
     if (previous) *previous = n;
     return 0;
 }
-extern "C" LONG __stdcall K_NtDuplicateObject(HANDLE sourceProcess, HANDLE source, HANDLE targetProcess,
-                                                HANDLE* target, ACCESS_MASK access, ULONG attributes, ULONG options) {
-    if (!target) return LONG(0xC000000Du);
-    HANDLE process = targetProcess ? targetProcess : GetCurrentProcess();
-    if (!DuplicateHandle(sourceProcess ? sourceProcess : GetCurrentProcess(), source, process, target,
-                         access, (attributes & 2u) != 0, options))
-        return LONG(0xC0000008u);
-    return 0;
-}
-// Xbox PHY exports are translated to Windows adapter/link discovery.
-// This deliberately reports host link availability; it does not emulate an MCPX PHY.
-namespace {
-ULONG QueryHostAdapterList(std::vector<unsigned char>& storage) {
-    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    ULONG bytes = 16 * 1024;
-    for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        try { storage.resize(bytes); }
-        catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
-        auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
-        ULONG result = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, adapters, &bytes);
-        if (result == ERROR_BUFFER_OVERFLOW) continue;
-        return result;
-    }
-    return ERROR_BUFFER_OVERFLOW;
-}
-}
-extern "C" ULONG __stdcall K_PhyGetLinkState(BOOLEAN verify) {
-    (void)verify; // Windows reports current operational state; it has no Xbox MII repoll mode.
-    std::vector<unsigned char> storage;
-    const ULONG result = QueryHostAdapterList(storage);
-    if (result != NO_ERROR) return 0;
-    const auto* adapter = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(storage.data());
-    for (; adapter; adapter = adapter->Next) {
-        if (adapter->IfType != IF_TYPE_SOFTWARE_LOOPBACK && adapter->OperStatus == IfOperStatusUp) return 1u;
-    }
-    return 0u;
-}
-extern "C" LONG __stdcall K_PhyInitialize(BOOLEAN forceReset, void* parameter2) {
-    (void)forceReset; (void)parameter2;
-    // Windows owns NIC initialization. Enumeration validates that the host networking
-    // subsystem is queryable; no physical reset or raw hardware access is attempted.
-    std::vector<unsigned char> storage;
-    const ULONG result = QueryHostAdapterList(storage);
-    return (result == NO_ERROR || result == ERROR_NO_DATA) ? 0 : LONG(0xC0000001u);
-}
 extern "C" void __stdcall K_Unsupported(uint32_t ordinal){char b[128];sprintf_s(b,"[XboxKernel] Unsupported import ordinal %u; aborting guest thread.\n",ordinal);OutputDebugStringA(b);ULONG_PTR parameter=ordinal;RaiseException(0xC000001D,EXCEPTION_NONCONTINUABLE,1,&parameter);}
+extern "C" void __stdcall K_AvSendTVEncoderOption(void*, uint32_t, uint32_t, uint32_t*) { K_Unsupported(2); }
 }
 extern "C" __declspec(naked) void KernelDispatch(){
     __asm {
-        pushfd
-        push edx
-        mov edx, [esp+8]
-        cmp edx, 59
-        jb trace_static_xnet_done
-        cmp edx, 87
-        jbe trace_static_xnet_entry
-        cmp edx, 187
-        je trace_static_xnet_entry
-        cmp edx, 190
-        je trace_static_xnet_entry
-        cmp edx, 196
-        je trace_static_xnet_entry
-        cmp edx, 198
-        je trace_static_xnet_entry
-        cmp edx, 200
-        je trace_static_xnet_entry
-        cmp edx, 202
-        je trace_static_xnet_entry
-        cmp edx, 207
-        je trace_static_xnet_entry
-        cmp edx, 211
-        je trace_static_xnet_entry
-        cmp edx, 218
-        je trace_static_xnet_entry
-        cmp edx, 219
-        je trace_static_xnet_entry
-        cmp edx, 236
-        je trace_static_xnet_entry
-        cmp edx, 252
-        je trace_static_xnet_entry
-        cmp edx, 253
-        jne trace_static_xnet_done
-        trace_static_xnet_entry: jmp trace_static_xnet
-        trace_static_xnet:
-        pop edx
-        popfd
-        pushfd
-        pushad
-        mov eax, [esp+40]
-        mov ecx, [esp+36]
-        push eax
-        push ecx
-        call XboxKernelTraceStaticXnetCall
-        add esp, 8
-        popad
-        popfd
-        jmp trace_static_xnet_exit
-        trace_static_xnet_done:
-        pop edx
-        popfd
-        trace_static_xnet_exit:
         mov eax, [esp]
         add esp, 4
         cmp eax, 1
         je av_get
+        cmp eax, 2
+        je av_send_unsupported
+        cmp eax, 3
+        je av_set_display_unsupported
         cmp eax, 4
         je av_set
+        cmp eax, 24
+        je ex_query_nv
+        cmp eax, 25
+        je ex_refurb
+        cmp eax, 29
+        je ex_save_nv
         cmp eax, 5
         je dbg_break
         cmp eax, 6
@@ -2024,6 +2218,8 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je ex_interlocked_compare_exchange64
         cmp eax, 23
         je pool_size
+        cmp eax, 47
+        je hal_register_shutdown_notification
         cmp eax, 45
         je smbus_read
         cmp eax, 50
@@ -2038,6 +2234,98 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je iex
         cmp eax, 55
         je iexa
+        cmp eax, 66
+        je io_create_file
+        cmp eax, 75
+        je io_query_file_information
+        cmp eax, 76
+        je io_query_volume_information
+        cmp eax, 79
+        je io_set_completion
+        cmp eax, 188
+        je nt_create_directory_object
+        cmp eax, 201
+        je nt_open_directory_object
+        cmp eax, 246
+        je ob_reference_object_by_handle
+        cmp eax, 248
+        je ob_reference_object_by_pointer
+        cmp eax, 250
+        je obf_dereference_object
+        cmp eax, 251
+        je obf_reference_object
+        cmp eax, 191
+        je nt_create_io_completion
+        cmp eax, 212
+        je nt_query_io_completion
+        cmp eax, 223
+        je nt_remove_io_completion
+        cmp eax, 227
+        je nt_set_io_completion
+        cmp eax, 228
+        je nt_set_system_time
+        cmp eax, 335
+        je xc_sha_init
+        cmp eax, 336
+        je xc_sha_update
+        cmp eax, 337
+        je xc_sha_final
+        cmp eax, 338
+        je xc_rc4_key
+        cmp eax, 339
+        je xc_rc4_crypt
+        cmp eax, 340
+        je xc_hmac
+        cmp eax, 346
+        je xc_des_key_parity
+        cmp eax, 350
+        je xc_crypt_service
+        cmp eax, 59
+        je io_allocate_irp
+        cmp eax, 60
+        je io_build_async_fsd
+        cmp eax, 61
+        je io_build_device_control
+        cmp eax, 62
+        je io_build_sync_fsd
+        cmp eax, 63
+        je io_check_share_access
+        cmp eax, 65
+        je io_create_device
+        cmp eax, 68
+        je io_delete_device
+        cmp eax, 72
+        je io_free_irp
+        cmp eax, 73
+        je io_initialize_irp
+        cmp eax, 77
+        je io_queue_thread_irp
+        cmp eax, 78
+        je io_remove_share_access
+        cmp eax, 80
+        je io_set_share_access
+        cmp eax, 81
+        je io_start_next_packet
+        cmp eax, 82
+        je io_start_next_packet_key
+        cmp eax, 83
+        je io_start_packet
+        cmp eax, 84
+        je io_sync_device_control
+        cmp eax, 85
+        je io_sync_fsd
+        cmp eax, 86
+        je iof_call_driver
+        cmp eax, 87
+        je iof_complete_request
+        cmp eax, 90
+        je io_dismount_volume
+        cmp eax, 91
+        je io_dismount_volume_name
+        cmp eax, 67
+        je io_create_symbolic_link
+        cmp eax, 69
+        je io_delete_symbolic_link
         cmp eax, 74
         je io_invalid_device_request
         cmp eax, 361
@@ -2066,6 +2354,10 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je ke_suspend_thread
         cmp eax, 254
         je ps_create_thread
+        cmp eax, 255
+        je ps_create_thread_ex
+        cmp eax, 256
+        je ps_query_statistics
         cmp eax, 258
         je ps_terminate_thread
         cmp eax, 56
@@ -2080,7 +2372,59 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je exf_insert_tail
         cmp eax, 34
         je exf_remove_head
-                cmp eax, 167
+                cmp eax, 39
+        je hal_disable_system_interrupt
+        cmp eax, 43
+        je hal_enable_system_interrupt
+        cmp eax, 44
+        je hal_get_interrupt_vector
+        cmp eax, 46
+        je hal_read_write_pci_space
+        cmp eax, 139
+        je ke_restore_fp_state
+        cmp eax, 142
+        je ke_save_fp_state
+        cmp eax, 38
+        je hal_clear_softint
+        cmp eax, 48
+        je hal_request_softint
+        cmp eax, 93
+        je ke_alert_thread
+        cmp eax, 98
+        je ke_connect_interrupt
+        cmp eax, 100
+        je ke_disconnect_interrupt
+        cmp eax, 105
+        je ke_initialize_apc
+        cmp eax, 109
+        je ke_initialize_interrupt
+        cmp eax, 118
+        je ke_insert_queue_apc
+        cmp eax, 141
+        je ke_rundown_queue
+        cmp eax, 153
+        je ke_synchronize_execution
+        cmp eax, 163
+        je ki_unlock_dispatcher
+        cmp eax, 168
+        je mm_claim_gpu_memory
+        cmp eax, 169
+        je mm_create_kernel_stack
+        cmp eax, 170
+        je mm_delete_kernel_stack
+        cmp eax, 175
+        je mm_lock_buffer_pages
+        cmp eax, 176
+        je mm_lock_physical_page
+        cmp eax, 177
+        je mm_map_io_space
+        cmp eax, 178
+        je mm_persist_memory
+        cmp eax, 181
+        je mm_query_statistics
+        cmp eax, 183
+        je mm_unmap_io_space
+        cmp eax, 167
         je mm_alloc_system
         cmp eax, 172
         je mm_free_system
@@ -2268,16 +2612,14 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je nt_free_vm
         cmp eax, 238
         je nt_yield
-        cmp eax, 252
-        je phy_get_link_state
-        cmp eax, 253
-        je phy_initialize
         cmp eax, 218
         je nt_query_volume_information_file
         cmp eax, 229
         je nt_set_timer_ex
         cmp eax, 207
         je nt_query_directory_file
+        cmp eax, 208
+        je nt_query_directory_object
         cmp eax, 210
         je nt_query_full_attributes_file
         cmp eax, 211
@@ -2286,6 +2628,10 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je nt_set_information_file
         cmp eax, 190
         je nt_create_file
+        cmp eax, 196
+        je nt_device_io_control_file
+        cmp eax, 200
+        je nt_fs_control_file
         cmp eax, 195
         je nt_delete_file
         cmp eax, 202
@@ -2439,6 +2785,11 @@ extern "C" __declspec(naked) void KernelDispatch(){
         add esp, 4
         ret
     av_get: jmp K_AvGetSavedDataAddress
+    av_send_unsupported: jmp K_AvSendTVEncoderOption
+    av_set_display_unsupported: jmp K_AvSetDisplayMode
+    ex_query_nv: jmp K_ExQueryNonVolatileSetting
+    ex_refurb: jmp K_ExReadWriteRefurbInfo
+    ex_save_nv: jmp K_ExSaveNonVolatileSetting
     av_set: jmp K_AvSetSavedDataAddress
     dbg_break: jmp K_DbgBreakPoint
     dbg_break_status: jmp K_DbgBreakPointWithStatus
@@ -2470,6 +2821,8 @@ extern "C" __declspec(naked) void KernelDispatch(){
     ke_set_thread_priority: jmp K_KeSetPriorityThread
     ke_suspend_thread: jmp K_KeSuspendThread
     ps_create_thread: jmp K_PsCreateSystemThread
+    ps_create_thread_ex: jmp K_PsCreateSystemThreadEx
+    ps_query_statistics: jmp K_PsQueryStatistics
     ps_terminate_thread: jmp K_PsTerminateSystemThread
     ke_query_base_priority: jmp K_KeQueryBasePriorityThread
     interlocked_flush_slist: jmp K_InterlockedFlushSList
@@ -2478,6 +2831,7 @@ extern "C" __declspec(naked) void KernelDispatch(){
     exf_insert_head: jmp K_ExfInterlockedInsertHeadList
     exf_insert_tail: jmp K_ExfInterlockedInsertTailList
     exf_remove_head: jmp K_ExfInterlockedRemoveHeadList
+    hal_register_shutdown_notification: jmp K_HalRegisterShutdownNotification
     hal_return_firmware: jmp K_HalReturnToFirmware
     rtl_assert: jmp K_RtlAssert
     hal_read_tray: jmp K_HalReadSMCTrayState
@@ -2504,6 +2858,39 @@ extern "C" __declspec(naked) void KernelDispatch(){
     ke_is_dpc: jmp K_KeIsExecutingDpc
     ke_test_alert: jmp K_KeTestAlertThread
     ke_set_event_boost: jmp K_KeSetEventBoostPriority
+    io_create_file: jmp K_IoCreateFile
+    io_query_file_information: jmp K_IoQueryFileInformation
+    io_query_volume_information: jmp K_IoQueryVolumeInformation
+    io_set_completion: jmp K_IoSetIoCompletion
+    nt_create_directory_object: jmp K_NtCreateDirectoryObject
+    nt_open_directory_object: jmp K_NtOpenDirectoryObject
+    nt_create_io_completion: jmp K_NtCreateIoCompletion
+    nt_query_io_completion: jmp K_NtQueryIoCompletion
+    nt_remove_io_completion: jmp K_NtRemoveIoCompletion
+    nt_set_io_completion: jmp K_NtSetIoCompletion
+    io_allocate_irp: jmp K_IoAllocateIrp
+    io_build_async_fsd: jmp K_IoBuildAsynchronousFsdRequest
+    io_build_device_control: jmp K_IoBuildDeviceIoControlRequest
+    io_build_sync_fsd: jmp K_IoBuildSynchronousFsdRequest
+    io_check_share_access: jmp K_IoCheckShareAccess
+    io_create_device: jmp K_IoCreateDevice
+    io_delete_device: jmp K_IoDeleteDevice
+    io_free_irp: jmp K_IoFreeIrp
+    io_initialize_irp: jmp K_IoInitializeIrp
+    io_queue_thread_irp: jmp K_IoQueueThreadIrp
+    io_remove_share_access: jmp K_IoRemoveShareAccess
+    io_set_share_access: jmp K_IoSetShareAccess
+    io_start_next_packet: jmp K_IoStartNextPacket
+    io_start_next_packet_key: jmp K_IoStartNextPacketByKey
+    io_start_packet: jmp K_IoStartPacket
+    io_sync_device_control: jmp K_IoSynchronousDeviceIoControlRequest
+    io_sync_fsd: jmp K_IoSynchronousFsdRequest
+    iof_call_driver: jmp K_IofCallDriver
+    iof_complete_request: jmp K_IofCompleteRequest
+    io_dismount_volume: jmp K_IoDismountVolume
+    io_dismount_volume_name: jmp K_IoDismountVolumeByName
+    io_create_symbolic_link: jmp K_IoCreateSymbolicLink
+    io_delete_symbolic_link: jmp K_IoDeleteSymbolicLink
     io_invalid_device_request: jmp K_IoInvalidDeviceRequest
     rtl_capture_context: jmp K_RtlCaptureContext
     rtl_capture_stack: jmp K_RtlCaptureStackBackTrace
@@ -2554,7 +2941,7 @@ extern "C" __declspec(naked) void KernelDispatch(){
     current_thread: jmp K_KeGetCurrentThread
     qpc: jmp K_KeQueryPerformanceCounter
     qpf: jmp K_KeQueryPerformanceFrequency
-    qst: jmp K_KeQuerySystemTime
+    qst: jmp K_KeQuerySystemTimeNative
     mm_alloc_system: jmp K_MmAllocateSystemMemory
     mm_free_system: jmp K_MmFreeSystemMemory
     mm_alloc: jmp K_MmAllocateContiguousMemory
@@ -2567,16 +2954,46 @@ extern "C" __declspec(naked) void KernelDispatch(){
     mm_query_protect: jmp K_MmQueryAddressProtect
     mm_query_size: jmp K_MmQueryAllocationSize
     mm_set_protect: jmp K_MmSetAddressProtect
+
+    hal_disable_system_interrupt: jmp K_HalDisableSystemInterrupt
+    hal_enable_system_interrupt: jmp K_HalEnableSystemInterrupt
+    hal_get_interrupt_vector: jmp K_HalGetInterruptVector
+    hal_read_write_pci_space: jmp K_HalReadWritePCISpace
+    ke_restore_fp_state: jmp K_KeRestoreFloatingPointState
+    ke_save_fp_state: jmp K_KeSaveFloatingPointState
+    hal_clear_softint: jmp K_HalClearSoftwareInterrupt
+    hal_request_softint: jmp K_HalRequestSoftwareInterrupt
+    ke_alert_thread: jmp K_KeAlertThread
+    ke_connect_interrupt: jmp K_KeConnectInterrupt
+    ke_disconnect_interrupt: jmp K_KeDisconnectInterrupt
+    ke_initialize_apc: jmp K_KeInitializeApc
+    ke_initialize_interrupt: jmp K_KeInitializeInterrupt
+    ke_insert_queue_apc: jmp K_KeInsertQueueApc
+    ke_rundown_queue: jmp K_KeRundownQueue
+    ke_synchronize_execution: jmp K_KeSynchronizeExecution
+    ki_unlock_dispatcher: jmp K_KfLowerIrql
+    mm_claim_gpu_memory: jmp K_MmClaimGpuInstanceMemory
+    mm_create_kernel_stack: jmp K_MmCreateKernelStack
+    mm_delete_kernel_stack: jmp K_MmDeleteKernelStack
+    mm_lock_buffer_pages: jmp K_MmLockUnlockBufferPages
+    mm_lock_physical_page: jmp K_MmLockUnlockPhysicalPage
+    mm_map_io_space: jmp K_MmMapIoSpace
+    mm_persist_memory: jmp K_MmPersistContiguousMemory
+    mm_query_statistics: jmp K_MmQueryStatistics
+    mm_unmap_io_space: jmp K_MmUnmapIoSpace
     nt_alloc_vm: jmp K_NtAllocateVirtualMemory
     nt_free_vm: jmp K_NtFreeVirtualMemory
     nt_yield: jmp K_NtYieldExecution
     nt_query_volume_information_file: jmp K_NtQueryVolumeInformationFile
     nt_set_timer_ex: jmp K_NtSetTimerEx
     nt_query_directory_file: jmp K_NtQueryDirectoryFile
+    nt_query_directory_object: jmp K_NtQueryDirectoryObject
     nt_query_full_attributes_file: jmp K_NtQueryFullAttributesFile
     nt_query_information_file: jmp K_NtQueryInformationFile
     nt_set_information_file: jmp K_NtSetInformationFile
     nt_create_file: jmp K_NtCreateFile
+    nt_device_io_control_file: jmp K_NtDeviceIoControlFile
+    nt_fs_control_file: jmp K_NtFsControlFile
     nt_delete_file: jmp K_NtDeleteFile
     nt_open_file: jmp K_NtOpenFile
     nt_read_file: jmp K_NtReadFile
@@ -2651,154 +3068,421 @@ extern "C" __declspec(naked) void KernelDispatch(){
     nt_query_mutant: jmp K_NtQueryMutant
     nt_query_semaphore: jmp K_NtQuerySemaphore
     nt_query_timer: jmp K_NtQueryTimer
-    phy_get_link_state: jmp K_PhyGetLinkState
-    phy_initialize: jmp K_PhyInitialize
+    nt_set_system_time: jmp K_NtSetSystemTime
+    xc_sha_init: jmp K_XcSHAInit
+    xc_sha_update: jmp K_XcSHAUpdate
+    xc_sha_final: jmp K_XcSHAFinal
+    xc_rc4_key: jmp K_XcRC4Key
+    xc_rc4_crypt: jmp K_XcRC4Crypt
+    xc_hmac: jmp K_XcHMAC
+    xc_des_key_parity: jmp K_XcDESKeyParity
+    xc_crypt_service: jmp K_XcCryptService
+    ob_reference_object_by_handle: jmp K_ObReferenceObjectByHandle
+    ob_reference_object_by_pointer: jmp K_ObReferenceObjectByPointer
+    obf_dereference_object: jmp K_ObfDereferenceObject
+    obf_reference_object: jmp K_ObfReferenceObject
     }
-}
-namespace {
-bool DecodeVa(uint32_t encoded,uint32_t key,uint32_t&va){va=encoded^key;return InImage(va,4);}
 }
 bool XboxKernelInitializeEeprom(const wchar_t* path) {
-    if (!path || !*path) return false;
-    g_eepromPath = path;
-    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    bool ok = GetFileSizeEx(f, &size) != FALSE;
-    if (ok && size.QuadPart == 0) {
-        // Blank EEPROM is intentionally unprovisioned, not a fabricated Xbox identity.
-        g_eeprom.fill(0xFF);
-        DWORD written = 0;
-        ok = WriteFile(f, g_eeprom.data(), DWORD(g_eeprom.size()), &written, nullptr) &&
-             written == g_eeprom.size() && FlushFileBuffers(f);
-    } else if (ok && size.QuadPart == static_cast<LONGLONG>(g_eeprom.size())) {
-        DWORD read = 0;
-        ok = SetFilePointer(f, 0, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-             ReadFile(f, g_eeprom.data(), DWORD(g_eeprom.size()), &read, nullptr) &&
-             read == g_eeprom.size();
-    } else {
-        ok = false; // Never silently truncate or replace a user's EEPROM backup.
-    }
-    CloseHandle(f);
-    g_eepromReady = ok;
+    const bool ok = XboxNvInitialize(path);
     if (ok) OutputDebugStringW(L"[XboxEEPROM] Persistent 256-byte EEPROM loaded. A blank all-FF image is unprovisioned and cannot register with Insignia.\\n");
     return ok;
 }
 
 void XboxKernelFlushEeprom() {
-    if (!g_eepromReady || g_eepromPath.empty()) return;
-    std::lock_guard<std::mutex> lock(g_eepromMutex);
-    HANDLE f = CreateFileW(g_eepromPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(f, g_eeprom.data(), DWORD(g_eeprom.size()), &written, nullptr);
-    FlushFileBuffers(f);
-    CloseHandle(f);
+    XboxNvFlush();
 }
 
 void XboxKernelSetTitlePath(const wchar_t* path){
     g_titleDirectory.clear();if(!path)return;g_titleDirectory=path;size_t p=g_titleDirectory.find_last_of(L"\\/");if(p!=std::wstring::npos)g_titleDirectory.resize(p);
 }
-void XboxKernelResetStaticXnetTrace() {
-    g_staticXnetRanges.fill({0, 0});
-    g_staticXnetRangeCount = 0;
-    g_staticXnetLibraryBuild = 0;
-    g_staticXnetTraceCount.store(0);
-    for (auto& logged : g_staticXnetLogged) logged.store(false);
-}
-void XboxKernelAddStaticXnetCodeRange(uint32_t address, uint32_t size, uint32_t libraryBuild) {
-    if (!address || !size || uint64_t(address) + size > 0x100000000ull ||
-        g_staticXnetRangeCount >= g_staticXnetRanges.size()) return;
-    g_staticXnetRanges[g_staticXnetRangeCount++] = {address, size};
-    if (libraryBuild) g_staticXnetLibraryBuild = libraryBuild;
-    char message[192]{};
-    sprintf_s(message, "[XboxKernel] Static XNET code section: VA=0x%08X size=0x%08X XNET-library-build=%u\n",
-        address, size, g_staticXnetLibraryBuild);
-    OutputDebugStringA(message);
-    std::fputs(message, stderr);
-}
-extern "C" void __cdecl XboxKernelTraceStaticXnetCall(uint32_t ordinal, uint32_t returnAddress) {
-    if (ordinal >= kThunkMax) return;
-    const char* name = XboxStaticXnetKernelCandidateName(ordinal);
-    if (!name || !XboxStaticXnetContains(g_staticXnetRanges.data(), g_staticXnetRangeCount, returnAddress))
-        return;
-    bool expected = false;
-    if (!g_staticXnetLogged[ordinal].compare_exchange_strong(expected, true)) return;
-    g_staticXnetTraceCount.fetch_add(1);
-    char message[224]{};
-    sprintf_s(message, "[XboxKernel] STATIC_XNET_KERNEL_CALL ordinal=%u (%s) caller=0x%08X XNET-library-build=%u\n",
-        ordinal, name, returnAddress, g_staticXnetLibraryBuild);
-    OutputDebugStringA(message);
-    std::fputs(message, stderr);
-}
-uint32_t XboxKernelGetStaticXnetTraceCount() {
-    return g_staticXnetTraceCount.load();
-}
-static void LogNetworkRelatedKernelImport(uint32_t ordinal) {
-    const char* name = XboxStaticXnetKernelCandidateName(ordinal);
-    if (!name) return;
-    char message[160]{};
-    sprintf_s(message, "[XboxKernel] XBE imports network/I-O candidate: ordinal %u (%s)\n",
-        ordinal, name);
-    OutputDebugStringA(message);
-}
-bool XboxKernelResolveImports(const XboxKernelState& image){
-    g_image=reinterpret_cast<uint8_t*>(uintptr_t(image.imageBase));g_base=image.imageBase;g_size=image.imageSize;g_entry=image.entryPoint;g_tls=image.tlsAddress;
-    if(!g_image||!InImage(g_entry)||!InImage(g_base+0x15Cu,4))return false;
-    const uint32_t importDirectory=*reinterpret_cast<uint32_t*>(g_image+0x15C);
-    auto resolveNonKernel=[&](){return XboxGuestResolveNonKernelImports(g_base,g_size,importDirectory);};
-    const uint32_t encoded=*reinterpret_cast<uint32_t*>(g_image+0x158);
-    uint32_t thunk=0;if(!DecodeVa(encoded,kRetailThunk,thunk)&&!DecodeVa(encoded,kDebugThunk,thunk)){
-        // Homebrew images may omit kernel imports; named XNET imports are still resolved.
-        if(encoded==0||encoded==kRetailThunk||encoded==kDebugThunk)return resolveNonKernel();
+bool XboxKernelProtectImage();
+
+bool XboxKernelResolveImports(const XboxKernelState& image) {
+    if (g_stubPage) {
+        VirtualFree(g_stubPage, 0, MEM_RELEASE);
+        g_stubPage = nullptr;
+    }
+    g_stubCount = 0;
+    g_image = reinterpret_cast<uint8_t*>(uintptr_t(image.imageBase));
+    g_base = image.imageBase;
+    g_size = image.imageSize;
+    g_headerSize = image.headerSize;
+    g_entry = image.entryPoint;
+    g_tls = image.tlsAddress;
+    g_sectionCount = image.sectionCount;
+    if (!g_image || !g_base || !g_size || !g_headerSize ||
+        !InImage(g_entry) || g_sectionCount == 0 || g_sectionCount > 96)
         return false;
+
+    // The loader has already selected the correct retail/debug/Chihiro XOR
+    // scheme and validated this decoded guest VA. Never decode it a second time.
+    const uint32_t thunk = image.kernelThunkAddress;
+    if (!thunk) {
+        const bool importsResolved = XboxGuestResolveNonKernelImports(
+            g_base, g_size, image.nonKernelImportDirectoryAddress);
+        // The guest process applies final section permissions once, after
+        // this resolver returns. Keep the image writable until that point.
+        return importsResolved;
     }
-    g_stubPage=VirtualAlloc(nullptr,0x2000,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
-    if(!g_stubPage)return false;
-    uint32_t* table=reinterpret_cast<uint32_t*>(uintptr_t(thunk));
-    for(uint32_t i=0;i<kThunkMax;i++){
-        if(!InImage(thunk+i*4,4))return false;
-        uint32_t v=table[i];
-        if(v==0){FlushInstructionCache(GetCurrentProcess(),g_stubPage,g_stubCount*10);return resolveNonKernel();}
-        if((v&0x80000000u)==0)return false;
-        uint32_t ordinal=v&0x7FFFFFFFu;if(ordinal>=kThunkMax)return false;LogNetworkRelatedKernelImport(ordinal);
-        void* target=DataFor(ordinal);if(!target)target=StubFor(ordinal);
-        if(!target)return false;
-        table[i]=uint32_t(reinterpret_cast<uintptr_t>(target));
+    if ((thunk & 3u) != 0 || !InImage(thunk, 4))
+        return false;
+
+    g_stubPage = VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT,
+                              PAGE_EXECUTE_READWRITE);
+    if (!g_stubPage) return false;
+    uint32_t* table = reinterpret_cast<uint32_t*>(uintptr_t(thunk));
+    for (uint32_t i = 0; i < kThunkMax; ++i) {
+        if (!InImage(thunk + i * 4u, 4)) return false;
+        const uint32_t value = table[i];
+        if (value == 0) {
+            FlushInstructionCache(GetCurrentProcess(), g_stubPage, g_stubCount * 10u);
+            const bool importsResolved = XboxGuestResolveNonKernelImports(
+                g_base, g_size, image.nonKernelImportDirectoryAddress);
+            // The guest process applies final section permissions once
+            // after import resolution has completed.
+            return importsResolved;
+        }
+        if ((value & 0x80000000u) == 0) return false;
+        const uint32_t ordinal = value & 0x7FFFFFFFu;
+        if (ordinal >= kThunkMax) return false;
+        void* target = DataFor(ordinal);
+        if (!target) target = StubFor(ordinal);
+        if (!target) return false;
+        table[i] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target));
     }
-    return false;
+    return false; // no terminating zero thunk within the bounded table
 }
-DWORD WINAPI XboxKernelStartXbe(void*){
-    if(!g_entry)return ERROR_INVALID_ADDRESS;
-    DWORD tlsIndex=TLS_OUT_OF_INDEXES;void* tlsBlock=nullptr;
-    if(g_tls){
-        struct TlsDirectory { uint32_t start,end,index,callbacks,zeroFill,characteristics; };
-        if(!InImage(g_tls,sizeof(TlsDirectory)))return ERROR_INVALID_ADDRESS;
-        auto*t=reinterpret_cast<TlsDirectory*>(uintptr_t(g_tls));
-        if(t->end<t->start||!InImage(t->start,t->end-t->start)||!InImage(t->index,4))return ERROR_INVALID_ADDRESS;
-        tlsIndex=TlsAlloc();if(tlsIndex==TLS_OUT_OF_INDEXES)return ERROR_NOT_ENOUGH_MEMORY;
-        uint64_t total=uint64_t(t->end-t->start)+t->zeroFill;
-        if(total>0x1000000){TlsFree(tlsIndex);return ERROR_INVALID_DATA;}
-        tlsBlock=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,size_t(total?total:1));
-        if(!tlsBlock){TlsFree(tlsIndex);return ERROR_NOT_ENOUGH_MEMORY;}
-        if(t->end>t->start)std::memcpy(tlsBlock,reinterpret_cast<void*>(uintptr_t(t->start)),t->end-t->start);
-        *reinterpret_cast<uint32_t*>(uintptr_t(t->index))=tlsIndex;
-        if(!TlsSetValue(tlsIndex,tlsBlock)){HeapFree(GetProcessHeap(),0,tlsBlock);TlsFree(tlsIndex);return GetLastError();}
-        if(t->callbacks){
-            if(!InImage(t->callbacks,4)){HeapFree(GetProcessHeap(),0,tlsBlock);TlsFree(tlsIndex);return ERROR_INVALID_ADDRESS;}
-            auto callbacks=reinterpret_cast<uint32_t*>(uintptr_t(t->callbacks));
-            for(uint32_t i=0;i<64&&InImage(t->callbacks+i*4,4)&&callbacks[i];++i){
-                using Callback=void (NTAPI*)(void*,DWORD,void*);
-                reinterpret_cast<Callback>(uintptr_t(callbacks[i]))(g_image,DLL_PROCESS_ATTACH,nullptr);
+
+bool XboxKernelProtectImage() {
+    SetLastError(ERROR_BAD_EXE_FORMAT);
+    if (!g_image || !g_headerSize || !g_sectionCount ||
+        !InImage(g_base + 0x120, 4))
+        return false;
+    const uint32_t tableVa = *reinterpret_cast<uint32_t*>(g_image + 0x120);
+    const uint64_t tableBytes = uint64_t(g_sectionCount) * 56u;
+    if (!InImage(tableVa, static_cast<uint32_t>(tableBytes))) return false;
+
+#pragma pack(push, 1)
+    struct SectionProtection {
+        uint32_t flags, virtualAddress, virtualSize, rawAddress, rawSize;
+        uint32_t nameAddress, refs, head, tail;
+        uint8_t digest[20];
+    };
+#pragma pack(pop)
+    static_assert(sizeof(SectionProtection) == 56, "XBE section header size");
+    for (uint32_t i = 0; i < g_sectionCount; ++i) {
+        SectionProtection section{};
+        std::memcpy(&section,
+            reinterpret_cast<const void*>(uintptr_t(tableVa + i * 56u)),
+            sizeof(section));
+        if (!section.virtualSize || section.virtualAddress < g_base ||
+            uint64_t(section.virtualAddress) + section.virtualSize >
+                uint64_t(g_base) + g_size)
+            return false;
+        // The original Xbox Pentium III has no NX bit: writable title pages
+        // are executable too. Preserve write permission from XBE flag 0, but
+        // do not translate a missing SECTION_EXECUTABLE bit into host DEP.
+        DWORD protection = (section.flags & 1u)
+            ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+        const uint64_t first = uint64_t(section.virtualAddress) & ~uint64_t(0xFFFu);
+        const uint64_t last = (uint64_t(section.virtualAddress) +
+            section.virtualSize + 0xFFFu) & ~uint64_t(0xFFFu);
+        const uint64_t imageEnd = uint64_t(g_base) + g_size;
+        const uint64_t boundedFirst = (std::max)(first, uint64_t(g_base));
+        const uint64_t boundedLast = (std::min)(last, imageEnd);
+        if (boundedLast > boundedFirst) {
+            DWORD oldProtection = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(uintptr_t(boundedFirst)),
+                SIZE_T(boundedLast - boundedFirst), protection, &oldProtection)) {
+                SetLastError(GetLastError() | 0x00010000u);
+                return false;
             }
         }
     }
-    using Entry=void(__cdecl*)();
-    DWORD result=0;
-    __try { reinterpret_cast<Entry>(uintptr_t(g_entry))(); }
-    __except(EXCEPTION_EXECUTE_HANDLER){OutputDebugStringW(L"[XboxKernel] XBE entry raised a structured exception.\n");result=GetExceptionCode();}
-    if(tlsIndex!=TLS_OUT_OF_INDEXES){TlsSetValue(tlsIndex,nullptr);if(tlsBlock)HeapFree(GetProcessHeap(),0,tlsBlock);TlsFree(tlsIndex);}
+    // The Xbox CPU also permits instruction fetches from the read-only
+    // header mapping; Windows DEP must not impose an NX restriction here.
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(g_image, g_headerSize, PAGE_EXECUTE_READ, &oldProtection)) {
+        SetLastError(GetLastError() | 0x00020000u);
+        return false;
+    }
+    return true;
+}
+
+void XboxKernelSetStartupEvent(HANDLE eventHandle) {
+    if (eventHandle) XboxKernelResetShutdownNotifications();
+    g_startupEvent = eventHandle;
+}
+
+void XboxKernelShutdownTitle() {
+    XboxKernelInvokeShutdownNotifications();
+    CloseAllFilesystemHandles();
+    XboxKernelResetThreadExports();
+    g_startupEvent = nullptr;
+    XboxKernelCloseAllObjectHandles();
+    if (g_stubPage) {
+        VirtualFree(g_stubPage, 0, MEM_RELEASE);
+        g_stubPage = nullptr;
+    }
+    g_stubCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_kernelObjectMutex);
+        for (auto& item : g_kernelObjects) if (item.second) CloseHandle(item.second);
+        g_kernelObjects.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_directorySearchMutex);
+        for (auto& item : g_directorySearches)
+            if (item.second.search != INVALID_HANDLE_VALUE) FindClose(item.second.search);
+        g_directorySearches.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_stringAllocationMutex);
+        for (void* allocation : g_stringAllocations)
+            if (allocation) HeapFree(GetProcessHeap(), 0, allocation);
+        g_stringAllocations.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_rwLockMapMutex);
+        g_rwLocks.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dpcMutex);
+        g_dpcs.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_guestQueueMapMutex);
+        g_guestQueues.clear();
+    }
+    g_image = nullptr;
+    g_base = g_size = g_entry = g_tls = g_headerSize = g_sectionCount = 0;
+    g_titleDirectory.clear();
+}
+
+static void ReleaseGuestTls(DWORD& tlsIndex, void*& tlsBlock,
+                              uint32_t* tlsIndexSlot) {
+    if (tlsIndex != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(tlsIndex, nullptr);
+        if (tlsBlock) HeapFree(GetProcessHeap(), 0, tlsBlock);
+        TlsFree(tlsIndex);
+        tlsIndex = TLS_OUT_OF_INDEXES;
+        tlsBlock = nullptr;
+    }
+    if (tlsIndexSlot) *tlsIndexSlot = TLS_OUT_OF_INDEXES;
+}
+
+static DWORD InvokeGuestTlsCallback(uint32_t address, void* image,
+                                      DWORD reason) {
+    using Callback = void (NTAPI*)(void*, DWORD, void*);
+    __try {
+        reinterpret_cast<Callback>(uintptr_t(address))(image, reason, nullptr);
+        return ERROR_SUCCESS;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+}
+
+namespace {
+std::uint32_t g_lastGuestExceptionCode = 0;
+std::uint32_t g_lastGuestExceptionInstruction = 0;
+std::uint32_t g_lastGuestAccessType = 0;
+std::uint32_t g_lastGuestFaultAddress = 0;
+std::uint32_t g_lastGuestFaultProtection = 0;
+std::uint32_t g_lastGuestFaultState = 0;
+std::uint32_t g_lastGuestEax = 0, g_lastGuestEbx = 0;
+std::uint32_t g_lastGuestEcx = 0, g_lastGuestEdx = 0;
+std::uint32_t g_lastGuestEsi = 0, g_lastGuestEdi = 0;
+std::uint32_t g_lastGuestEbp = 0, g_lastGuestEsp = 0;
+
+int GuestExceptionFilter(EXCEPTION_POINTERS* exception) {
+    // NXDK probes the Xbox Pentium III clock with RDMSR 0x2A. Emulate only
+    // that documented register; unknown MSRs remain normal guest faults.
+    if (exception && exception->ExceptionRecord &&
+        exception->ExceptionRecord->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION &&
+        exception->ContextRecord) {
+        CONTEXT* cpu = exception->ContextRecord;
+        const std::uintptr_t ip = static_cast<std::uintptr_t>(cpu->Eip);
+        MEMORY_BASIC_INFORMATION instructionMemory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(ip), &instructionMemory,
+                         sizeof(instructionMemory)) == sizeof(instructionMemory) &&
+            instructionMemory.State == MEM_COMMIT &&
+            !(instructionMemory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+            static_cast<std::uint64_t>(ip) + 2u <=
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+                    instructionMemory.BaseAddress)) + instructionMemory.RegionSize) {
+            std::uint8_t opcode[2]{};
+            std::memcpy(opcode, reinterpret_cast<const void*>(ip), sizeof(opcode));
+            if (XboxGuestEmulateRdmsr(cpu, opcode, sizeof(opcode)))
+                return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (exception && exception->ExceptionRecord) {
+        const auto* record = exception->ExceptionRecord;
+        if (exception->ContextRecord) {
+            const CONTEXT* context = exception->ContextRecord;
+            g_lastGuestEax = context->Eax; g_lastGuestEbx = context->Ebx;
+            g_lastGuestEcx = context->Ecx; g_lastGuestEdx = context->Edx;
+            g_lastGuestEsi = context->Esi; g_lastGuestEdi = context->Edi;
+            g_lastGuestEbp = context->Ebp; g_lastGuestEsp = context->Esp;
+        }
+        g_lastGuestExceptionCode = record->ExceptionCode;
+        g_lastGuestExceptionInstruction =
+            static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(
+                record->ExceptionAddress));
+        if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            record->NumberParameters >= 2) {
+            g_lastGuestAccessType =
+                static_cast<std::uint32_t>(record->ExceptionInformation[0]);
+            g_lastGuestFaultAddress =
+                static_cast<std::uint32_t>(record->ExceptionInformation[1]);
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(
+                    static_cast<std::uintptr_t>(g_lastGuestFaultAddress)),
+                    &memory, sizeof(memory)) == sizeof(memory)) {
+                g_lastGuestFaultProtection = memory.Protect;
+                g_lastGuestFaultState = memory.State;
+            }
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+}
+
+void XboxKernelGetLastExceptionDiagnostic(std::uint32_t* code,
+                                          std::uint32_t* instruction,
+                                          std::uint32_t* accessType,
+                                          std::uint32_t* faultAddress,
+                                          std::uint32_t* faultProtection,
+                                          std::uint32_t* faultState,
+                                          std::uint32_t* eax, std::uint32_t* ebx,
+                                          std::uint32_t* ecx, std::uint32_t* edx,
+                                          std::uint32_t* esi, std::uint32_t* edi,
+                                          std::uint32_t* ebp, std::uint32_t* esp) {
+    if (code) *code = g_lastGuestExceptionCode;
+    if (instruction) *instruction = g_lastGuestExceptionInstruction;
+    if (accessType) *accessType = g_lastGuestAccessType;
+    if (faultAddress) *faultAddress = g_lastGuestFaultAddress;
+    if (faultProtection) *faultProtection = g_lastGuestFaultProtection;
+    if (faultState) *faultState = g_lastGuestFaultState;
+    if (eax) *eax = g_lastGuestEax; if (ebx) *ebx = g_lastGuestEbx;
+    if (ecx) *ecx = g_lastGuestEcx; if (edx) *edx = g_lastGuestEdx;
+    if (esi) *esi = g_lastGuestEsi; if (edi) *edi = g_lastGuestEdi;
+    if (ebp) *ebp = g_lastGuestEbp; if (esp) *esp = g_lastGuestEsp;
+}
+
+DWORD WINAPI XboxKernelStartXbe(void*) {
+    XboxKernelInitializeCurrentThread();
+    XboxKernelBeginObjectHandleSession();
+    if (!g_entry || !InImage(g_entry)) return ERROR_INVALID_ADDRESS;
+
+    DWORD tlsIndex = TLS_OUT_OF_INDEXES;
+    void* tlsBlock = nullptr;
+    uint32_t* tlsIndexSlot = nullptr;
+    uint32_t* callbacks = nullptr;
+    uint32_t callbackCount = 0;
+    uint32_t attachedCallbacks = 0;
+
+    struct TlsDirectory {
+        uint32_t start, end, index, callbacks, zeroFill, characteristics;
+    };
+
+    if (g_tls) {
+        if (!InImage(g_tls, sizeof(TlsDirectory))) return ERROR_INVALID_ADDRESS;
+        auto* tls = reinterpret_cast<TlsDirectory*>(uintptr_t(g_tls));
+        if (tls->end < tls->start ||
+            !InImage(tls->start, tls->end - tls->start) ||
+            !InImage(tls->index, sizeof(uint32_t)))
+            return ERROR_INVALID_ADDRESS;
+
+        tlsIndexSlot = reinterpret_cast<uint32_t*>(uintptr_t(tls->index));
+        *tlsIndexSlot = TLS_OUT_OF_INDEXES;
+
+        // Validate the complete callback array before running any user code.
+        // This prevents a malformed later entry from leaving earlier callbacks
+        // attached while TLS resources are being torn down.
+        if (tls->callbacks) {
+            if (!InImage(tls->callbacks, sizeof(uint32_t)))
+                return ERROR_INVALID_ADDRESS;
+            callbacks = reinterpret_cast<uint32_t*>(uintptr_t(tls->callbacks));
+            bool terminated = false;
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint64_t slot = uint64_t(tls->callbacks) + uint64_t(i) * 4u;
+                if (slot > UINT32_MAX ||
+                    !InImage(static_cast<uint32_t>(slot), sizeof(uint32_t)))
+                    return ERROR_INVALID_ADDRESS;
+                const uint32_t callback = callbacks[i];
+                if (!callback) {
+                    callbackCount = i;
+                    terminated = true;
+                    break;
+                }
+                if (!InImage(callback, 1)) return ERROR_INVALID_ADDRESS;
+            }
+            if (!terminated) return ERROR_INVALID_ADDRESS;
+        }
+
+        const uint64_t templateSize = uint64_t(tls->end) - tls->start;
+        const uint64_t total = templateSize + tls->zeroFill;
+        if (total > 0x1000000u) return ERROR_INVALID_DATA;
+
+        tlsIndex = TlsAlloc();
+        if (tlsIndex == TLS_OUT_OF_INDEXES) return ERROR_NOT_ENOUGH_MEMORY;
+        tlsBlock = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                             size_t(total ? total : 1));
+        if (!tlsBlock) {
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (templateSize)
+            std::memcpy(tlsBlock, reinterpret_cast<void*>(uintptr_t(tls->start)),
+                        size_t(templateSize));
+        if (!TlsSetValue(tlsIndex, tlsBlock)) {
+            const DWORD error = GetLastError();
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return error;
+        }
+        *tlsIndexSlot = tlsIndex;
+
+        for (; attachedCallbacks < callbackCount; ++attachedCallbacks) {
+            const DWORD callbackStatus = InvokeGuestTlsCallback(
+                callbacks[attachedCallbacks], g_image, DLL_PROCESS_ATTACH);
+            if (callbackStatus != ERROR_SUCCESS) {
+                while (attachedCallbacks) {
+                    InvokeGuestTlsCallback(callbacks[--attachedCallbacks],
+                                           g_image, DLL_PROCESS_DETACH);
+                }
+                ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+                return callbackStatus;
+            }
+        }
+    }
+
+    // The guest process signals readiness only after TLS and process-attach
+    // callbacks have completed.
+    if (g_startupEvent) SetEvent(g_startupEvent);
+
+    g_lastGuestExceptionCode = 0;
+    g_lastGuestExceptionInstruction = 0;
+    g_lastGuestAccessType = 0;
+    g_lastGuestFaultAddress = 0;
+    g_lastGuestFaultProtection = 0;
+    g_lastGuestFaultState = 0;
+    g_lastGuestEax = g_lastGuestEbx = g_lastGuestEcx = g_lastGuestEdx = 0;
+    g_lastGuestEsi = g_lastGuestEdi = g_lastGuestEbp = g_lastGuestEsp = 0;
+    DWORD result = 0;
+    using Entry = void (__cdecl*)();
+    __try {
+        reinterpret_cast<Entry>(uintptr_t(g_entry))();
+    } __except(GuestExceptionFilter(GetExceptionInformation())) {
+        result = GetExceptionCode();
+    }
+
+    // Detach only callbacks whose attach invocation completed, in reverse order.
+    while (attachedCallbacks) {
+        InvokeGuestTlsCallback(callbacks[--attachedCallbacks],
+                               g_image, DLL_PROCESS_DETACH);
+    }
+    ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
     return result;
 }
