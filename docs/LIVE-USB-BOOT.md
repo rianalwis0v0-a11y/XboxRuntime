@@ -54,8 +54,7 @@ physical USB device may have a different Windows letter.
 This is a boot-layout and namespace milestone, **not a finished live-USB
 console replacement**:
 
-1. The launcher still uses a title file picker; it does not yet automatically
-   start the dashboard.
+1. The launcher now automatically selects a dashboard XBE from an internal fixed disk.
 2. Physical DVD insertion monitoring and XDVD/XDVDFS media detection are not
    wired into the launcher.
 3. The current XDVDFS module opens image files, not raw optical devices, and
