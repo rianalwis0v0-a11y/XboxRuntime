@@ -6,6 +6,7 @@ project(XboxRuntimeNv2aProvider LANGUAGES C CXX)
 # it can be built by the kernel integration workflow.
 set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(XBOXRECOMP_BUILD_D3D8 ON CACHE BOOL "" FORCE)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/ApplyXboxRecompNv2aVshPatch.cmake")
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../third_party/xboxrecomp"
                  "${CMAKE_CURRENT_BINARY_DIR}/xboxrecomp")
 
@@ -65,4 +66,14 @@ if(BUILD_TESTING)
     )
     add_dependencies(nv2a_smoke nv2a)
     add_test(NAME nv2a_smoke COMMAND nv2a_smoke)
+    add_executable(nv2a_hlsl_smoke ../../tests/nv2a_hlsl_smoke.c)
+    target_include_directories(nv2a_hlsl_smoke PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/xboxrecomp/src/d3d"
+    )
+    target_link_libraries(nv2a_hlsl_smoke PRIVATE xbox_d3d8 d3dcompiler)
+    target_compile_definitions(nv2a_hlsl_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(nv2a_hlsl_smoke PRIVATE /W4 /permissive-)
+    endif()
+    add_test(NAME nv2a_hlsl_smoke COMMAND nv2a_hlsl_smoke)
 endif()
