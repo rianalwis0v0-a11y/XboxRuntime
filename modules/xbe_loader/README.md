@@ -29,10 +29,10 @@ The host starts all modules first, then calls the kernel export
 `XBE_GetExecutionBackend(XBE_EXECUTION_BACKEND*)` and passes the returned table
 to `XBE_RegisterExecutionBackend`. This avoids a startup-order cycle: the kernel
 is initialized before the loader DLL is loaded, but the backend is registered
-only after both are ready. TLS metadata and the XBE certificate/library-version
-and non-kernel-import directory addresses are passed through unchanged; full TLS
-allocation/callback semantics and import-directory interpretation remain the
-backend's responsibility.
+only after both are ready. TLS metadata and the XBE certificate/library-version and non-kernel-import
+directory addresses are passed through unchanged. The parser checks import
+descriptor structure and TLS callback targets; actual import binding, per-thread
+TLS allocation, and callback invocation remain the backend's responsibility.
 
 The parser validates the XBEH header, versioned certificate extent (including
 legacy v1), section table and section ranges and names, retail/debug entry-point
