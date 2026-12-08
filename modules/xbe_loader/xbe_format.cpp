@@ -73,6 +73,27 @@ bool ReadVirtual32(const std::uint8_t* file, std::size_t fileSize,
     return true;
 }
 
+bool ReadVirtualWideString(const std::uint8_t* file, std::size_t fileSize,
+                           const Image& image, std::uint32_t address,
+                           std::size_t maximumCharacters) noexcept {
+    if (address == 0 || maximumCharacters == 0) return false;
+    for (std::size_t i = 0; i < maximumCharacters; ++i) {
+        const std::uint64_t current =
+            static_cast<std::uint64_t>(address) + i * 2u;
+        if (current > (std::numeric_limits<std::uint32_t>::max)() - 1u)
+            return false;
+        std::uint8_t low = 0;
+        std::uint8_t high = 0;
+        if (!ReadVirtualByte(file, fileSize, image,
+                             static_cast<std::uint32_t>(current), &low) ||
+            !ReadVirtualByte(file, fileSize, image,
+                             static_cast<std::uint32_t>(current + 1u), &high))
+            return false;
+        if (low == 0 && high == 0) return i != 0;
+    }
+    return false;
+}
+
 bool ReadVirtualCString(const std::uint8_t* file, std::size_t fileSize,
                        const Image& image, std::uint32_t address,
                        std::size_t maximumLength) noexcept {
@@ -295,13 +316,12 @@ Result Parse(const std::uint8_t* file, std::size_t fileSize,
     }
 
 
-    // Validate the non-kernel import descriptor list before handing it to
-    // the execution backend. Each descriptor contains an image-name VA,
-    // import count, and thunk-array VA; a zero thunk-array VA terminates the
-    // descriptor list. Bound both dimensions so malformed XBEs cannot make a
-    // backend walk arbitrary guest memory.
+    // Validate the Xbox non-kernel import descriptor list before handing it
+    // to the execution backend. Each descriptor is two 32-bit fields:
+    // ImageThunkData followed by a UTF-16 ImageName VA. A null thunk VA
+    // terminates the descriptor list; each thunk array is itself null-ended.
     if (parsed.nonKernelImportDirectoryAddress != 0) {
-        constexpr std::uint32_t kImportDescriptorSize = 12u;
+        constexpr std::uint32_t kImportDescriptorSize = 8u;
         constexpr std::uint32_t kMaximumImportDescriptors = 128u;
         constexpr std::uint32_t kMaximumImportsPerDescriptor = 4096u;
         bool terminated = false;
@@ -315,28 +335,25 @@ Result Parse(const std::uint8_t* file, std::size_t fileSize,
                     (kImportDescriptorSize - 1u))
                 break;
             const auto descriptor = static_cast<std::uint32_t>(descriptorAddress);
-            std::uint32_t imageName = 0;
-            std::uint32_t importCount = 0;
             std::uint32_t thunkAddress = 0;
-            if (!ReadVirtual32(file, fileSize, parsed, descriptor, &imageName) ||
-                !ReadVirtual32(file, fileSize, parsed, descriptor + 4u, &importCount) ||
-                !ReadVirtual32(file, fileSize, parsed, descriptor + 8u, &thunkAddress))
+            std::uint32_t imageName = 0;
+            if (!ReadVirtual32(file, fileSize, parsed, descriptor, &thunkAddress) ||
+                !ReadVirtual32(file, fileSize, parsed, descriptor + 4u, &imageName))
                 return {Error::InvalidImportDirectory, descriptor};
             if (thunkAddress == 0) {
                 terminated = true;
                 break;
             }
-            if (imageName == 0 || importCount == 0 ||
-                importCount > kMaximumImportsPerDescriptor ||
-                !ReadVirtualCString(file, fileSize, parsed, imageName, 260u))
+            if (!ReadVirtualWideString(file, fileSize, parsed, imageName, 260u))
                 return {Error::InvalidImportDirectory, descriptor};
             bool thunkTerminated = false;
             for (std::uint32_t thunkIndex = 0;
-                 thunkIndex <= importCount; ++thunkIndex) {
+                 thunkIndex < kMaximumImportsPerDescriptor; ++thunkIndex) {
                 const std::uint64_t thunkVa =
                     static_cast<std::uint64_t>(thunkAddress) +
                     static_cast<std::uint64_t>(thunkIndex) * 4u;
-                if (thunkVa > (std::numeric_limits<std::uint32_t>::max)())
+                if (thunkVa >
+                    (std::numeric_limits<std::uint32_t>::max)() - 3u)
                     break;
                 std::uint32_t thunk = 0;
                 if (!ReadVirtual32(file, fileSize, parsed,
