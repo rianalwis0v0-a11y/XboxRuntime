@@ -1,51 +1,77 @@
 # XboxRuntime
 
-XboxRuntime is an experimental, modular Original Xbox compatibility runtime for Windows. It is under active development; passing smoke tests does not imply compatibility with retail games.
+XboxRuntime is an experimental Original Xbox compatibility runtime for Windows. It separates the x64 host from a native x86 guest process. It is under active development; passing smoke tests does not imply retail-game compatibility.
 
-## Project layout on `main`
+## Repository layout
 
 | Path | Responsibility |
 | --- | --- |
-| `.github/workflows/` | CI workflows; currently includes XBE loader tests |
-| `boot/` | Boot and launch experiments |
-| `docs/` | Architecture notes and subsystem documentation |
-| `guest32/` | 32-bit guest-side execution and compatibility code |
-| `main/` | Host runtime/application code |
-| `modules/fatx/` | FATX filesystem module |
-| `modules/xbe_loader/` | XBE loading module |
-| `modules/module_api.h` | Shared module interface |
-| `tests/` | Test sources and fixtures |
-| `chat.txt` | Historical development transcript; reference only, not build input |
+| `.github/workflows/` | Windows CI for the XBE loader, x86 guest, kernel, and XNet tests |
+| `boot/` | Windows boot/launcher application |
+| `docs/` | Architecture, ABI, filesystem, NV2A, and networking notes |
+| `guest32/` | Native x86 guest process, kernel API compatibility, XNet/XSocket, GPU IPC, and filesystem bridges |
+| `main/` | x64 host runtime orchestrator and module lifecycle |
+| `modules/audio/` | PCM16 host audio transport |
+| `modules/fatx/` | FATX filesystem and provider |
+| `modules/input/` | XInput-backed controller bridge |
+| `modules/insignia_dns/` | Insignia DNS zone resolver |
+| `modules/nv2a/` | NV2A provider and renderer bridge |
+| `modules/xbe_loader/` | Bounded XBE parser, image mapper, and execution-backend handoff |
+| `modules/xbox_kernel/` | Host-side kernel execution backend and GPU service |
+| `modules/xbox_storage/` | Host storage discovery |
+| `modules/xdvdfs/` | Read-only XDVDFS parser/provider |
+| `tests/` | Host, guest, filesystem, loader, kernel, GPU, and networking smoke tests |
+| `third_party/xboxrecomp/` | Pinned upstream submodule used by the NV2A provider |
+| `tools/` | Kernel export catalogues and audit scripts |
 
-This table describes the current `main` branch, not the more advanced feature branches.
+## Architecture
+
+- `boot.exe` starts the host runtime DLL.
+- The x64 host loads subsystem modules and registers the kernel's ABI v2 execution backend with the XBE loader.
+- The XBE loader validates the file and delegates guest image mapping and execution to the backend; it does not call an Xbox entry point as a Windows function.
+- Xbox title code runs in a separate 32-bit guest process. Guest pointers and handles remain 32-bit values; host pointers are not passed through the guest IPC protocol.
+- The kernel backend uses the NV2A provider for GPU register, memory, and command services.
+- FATX, XDVDFS, audio, input, networking, and DNS are separate subsystem boundaries with their own limitations and tests.
 
 ## Build and test
 
-There is no confirmed single root-level build command on the current `main` tree. Follow the CMake project and workflow for the subsystem being changed. The workflows under `.github/workflows/` are the authoritative record of automated build and test coverage.
+There is not yet one verified root-level CMake build entrypoint. Use the subsystem project and workflow that matches the change.
 
-Before submitting changes:
+The x86 guest and XNet tests can be configured on Windows with:
 
-1. Build the affected host and guest targets.
-2. Run the subsystem's unit and ABI tests.
-3. Run the relevant end-to-end smoke fixture.
-4. Record known failures explicitly. A smoke test is not proof of retail-game compatibility.
+```powershell
+cmake -S guest32 -B build-guest32 -A Win32
+cmake --build build-guest32 --config Release --target xbe_guest32 network_smoke guest_api_registry_smoke
+ctest --test-dir build-guest32 -C Release --output-on-failure
+```
 
-## Architecture boundaries
+The portable XBE parser tests can be run with a C++17 compiler:
 
-- Keep host runtime and 32-bit guest interfaces explicit and versioned.
-- Guest kernel APIs are user-mode compatibility implementations, not a replacement Xbox kernel.
-- Keep NV2A guest memory, command submission, GPU state, and host graphics translation boundaries explicit.
-- Keep storage, networking, audio, and graphics independently testable.
-- Do not add a host kernel driver unless project scope explicitly requires one.
+```sh
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror \
+  tests/xbe_format_tests.cpp modules/xbe_loader/xbe_format.cpp \
+  -o xbe_format_tests
+./xbe_format_tests
+```
 
-## Branch and contribution policy
+The GitHub Actions workflows are the authoritative record of CI status. Record failures and unsupported behavior explicitly; a successful build or smoke test is not proof of a retail game boot.
+
+## Current limitations
+
+- The execution backend has passed synthetic x86 guest/TLS smoke coverage, but general retail XBE compatibility is not certified.
+- XBE structural validation does not authenticate the RSA signature or implement Xbox secure-boot policy.
+- XNet key bookkeeping and selected DNS/socket APIs are implemented; encrypted Xbox System Link, online sign-in, and full QoS wire behavior are not complete.
+- NV2A translation and DMA/AGP support remain incomplete; successful guest entry does not prove a rendered frame.
+- Audio is a PCM16 transport, not a complete DirectSound/MCPX implementation.
+- XDVDFS is read-only; FATX and physical-media support remain subject to the documented provider limits.
+
+## Branch policy
 
 - `main` is the canonical integration branch.
-- Integrate feature work through reviewed, tested changes.
-- Do not merge branches solely because they exist. Check ancestry, overlapping files, dependencies, licensing, and CI first.
-- Keep unfinished work clearly marked until integrated and tested.
-- Delete a feature branch only after its unique changes are present in `main` and its pull request is resolved.
+- Integrate feature work only after checking ancestry, overlapping files, dependencies, licensing, and CI.
+- Keep unfinished or diagnostic work on its feature branch until it is integrated and validated.
+- Delete a feature branch only after its unique changes are present in `main` or intentionally archived.
 
 ## Licensing
 
-Check the license and provenance of every imported source file before copying or modifying it. The top-level license does not override third-party license obligations. Preserve upstream notices and attribution.
+Check the license and provenance of every imported source file before copying or modifying it. Preserve third-party notices and attribution. The top-level license does not override third-party license obligations.
