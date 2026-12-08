@@ -26,6 +26,7 @@
 #include "kernel_system.h"
 #include "kernel_nvsettings.h"
 #include "kernel_memory.h"
+#include "kernel_physical_memory.h"
 #include "kernel_thread_exports.h"
 #include "kernel_io_completion.h"
 #include "kernel_io_exports.h"
@@ -45,6 +46,7 @@ constexpr uint32_t kThunkMax=379;
 static uint8_t* g_image=nullptr;
 static uint32_t g_base=0,g_size=0,g_entry=0,g_tls=0,g_headerSize=0,g_sectionCount=0;
 static HANDLE g_startupEvent=nullptr;
+static HANDLE g_guestExitEvent=nullptr;
 static void* g_stubPage=nullptr;
 static uint32_t g_stubCount=0;
 static void* g_savedAv=nullptr;
@@ -605,8 +607,18 @@ extern "C" uint64_t __stdcall K_KeQueryPerformanceFrequency(){
 extern "C" void __stdcall K_KeQuerySystemTimeNative(LARGE_INTEGER*out){
     if (out) out->QuadPart = XboxKernelCurrentSystemTime100ns();
 }
-extern "C" void* __stdcall K_MmAllocateContiguousMemory(uint32_t n){return VirtualAlloc(nullptr,n,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);}
-extern "C" void* __stdcall K_MmAllocateContiguousMemoryEx(uint32_t n,uint32_t,uint32_t,uint32_t,uint32_t){return K_MmAllocateContiguousMemory(n);}
+extern "C" void* __stdcall K_MmAllocateContiguousMemory(uint32_t n) {
+    std::uint32_t physical = 0;
+    return XboxKernelAllocatePhysicalMemory(n, 0u, 0x03FFFFFFu,
+        0x1000u, &physical);
+}
+extern "C" void* __stdcall K_MmAllocateContiguousMemoryEx(
+    uint32_t n, uint32_t lowest, uint32_t highest,
+    uint32_t alignment, uint32_t) {
+    std::uint32_t physical = 0;
+    return XboxKernelAllocatePhysicalMemory(n, lowest, highest,
+        alignment ? alignment : 0x1000u, &physical);
+}
 
 extern "C" void* __stdcall K_MmAllocateSystemMemory(ULONG bytes, ULONG protect) {
     if (!bytes) return nullptr;
@@ -616,8 +628,14 @@ extern "C" void* __stdcall K_MmAllocateSystemMemory(ULONG bytes, ULONG protect) 
 extern "C" BOOL __stdcall K_MmFreeSystemMemory(void* base, ULONG) {
     return base ? VirtualFree(base, 0, MEM_RELEASE) : FALSE;
 }
-extern "C" void __stdcall K_MmFreeContiguousMemory(void*p){if(p)VirtualFree(p,0,MEM_RELEASE);}
-extern "C" void* __stdcall K_MmGetPhysicalAddress(void*p){return p;}
+extern "C" void __stdcall K_MmFreeContiguousMemory(void* p) {
+    if (p) (void)XboxKernelFreePhysicalMemory(p);
+}
+extern "C" uint64_t __stdcall K_MmGetPhysicalAddress(void* p) {
+    std::uint32_t physical = 0;
+    return XboxKernelTranslateGuestVirtualToPhysical(
+        p, 1u, XboxGuestMemoryRead, &physical) ? physical : 0u;
+}
 extern "C" BOOL __stdcall K_MmIsAddressValid(void*p){MEMORY_BASIC_INFORMATION m{};return p&&VirtualQuery(p,&m,sizeof(m))&&m.State==MEM_COMMIT;}
 struct GuestUnicodeString { USHORT Length,MaximumLength; wchar_t* Buffer; };
 struct GuestAnsiString { USHORT Length,MaximumLength; char* Buffer; };
@@ -2077,9 +2095,21 @@ extern "C" void __stdcall K_RtlRip(const char* message, const char* file, ULONG 
 }
 extern "C" void __stdcall K_KeBugCheck(ULONG code) { ExitProcess(code); }
 extern "C" void __stdcall K_KeBugCheckEx(ULONG code, ULONG, ULONG, ULONG, ULONG) { ExitProcess(code); }
-extern "C" void __stdcall K_HalReturnToFirmware(ULONG) { XboxKernelInvokeShutdownNotifications(); ExitProcess(0); }
+extern "C" void __stdcall K_HalReturnToFirmware(ULONG) {
+    if (g_guestExitEvent) {
+        SetEvent(g_guestExitEvent);
+        ExitThread(ERROR_SUCCESS);
+    }
+    ExitProcess(ERROR_SUCCESS);
+}
 extern "C" BOOL __stdcall K_HalIsResetOrShutdownPending() { return FALSE; }
-extern "C" void __stdcall K_HalInitiateShutdown() { XboxKernelInvokeShutdownNotifications(); ExitProcess(0); }
+extern "C" void __stdcall K_HalInitiateShutdown() {
+    if (g_guestExitEvent) {
+        SetEvent(g_guestExitEvent);
+        ExitThread(ERROR_SUCCESS);
+    }
+    ExitProcess(ERROR_SUCCESS);
+}
 extern "C" ULONG __stdcall K_DbgPrompt(const char* prompt, char* response, ULONG length) {
     if (prompt) OutputDebugStringA(prompt);
     if (response && length) response[0] = 0;
@@ -2618,8 +2648,6 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je nt_set_timer_ex
         cmp eax, 207
         je nt_query_directory_file
-        cmp eax, 208
-        je nt_query_directory_object
         cmp eax, 210
         je nt_query_full_attributes_file
         cmp eax, 211
@@ -2987,7 +3015,6 @@ extern "C" __declspec(naked) void KernelDispatch(){
     nt_query_volume_information_file: jmp K_NtQueryVolumeInformationFile
     nt_set_timer_ex: jmp K_NtSetTimerEx
     nt_query_directory_file: jmp K_NtQueryDirectoryFile
-    nt_query_directory_object: jmp K_NtQueryDirectoryObject
     nt_query_full_attributes_file: jmp K_NtQueryFullAttributesFile
     nt_query_information_file: jmp K_NtQueryInformationFile
     nt_set_information_file: jmp K_NtSetInformationFile
@@ -3214,12 +3241,16 @@ void XboxKernelSetStartupEvent(HANDLE eventHandle) {
     if (eventHandle) XboxKernelResetShutdownNotifications();
     g_startupEvent = eventHandle;
 }
+void XboxKernelSetGuestExitEvent(HANDLE eventHandle) {
+    g_guestExitEvent = eventHandle;
+}
 
 void XboxKernelShutdownTitle() {
     XboxKernelInvokeShutdownNotifications();
     CloseAllFilesystemHandles();
     XboxKernelResetThreadExports();
     g_startupEvent = nullptr;
+    g_guestExitEvent = nullptr;
     XboxKernelCloseAllObjectHandles();
     if (g_stubPage) {
         VirtualFree(g_stubPage, 0, MEM_RELEASE);
@@ -3476,6 +3507,19 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
         reinterpret_cast<Entry>(uintptr_t(g_entry))();
     } __except(GuestExceptionFilter(GetExceptionInformation())) {
         result = GetExceptionCode();
+    }
+
+    // NXDK's CRT startup creates main() on a detached thread and returns.
+    // Keep the image and TLS alive until that real title thread exits through
+    // HalReturnToFirmware.
+    if (result == ERROR_SUCCESS) {
+        if (!g_guestExitEvent) {
+            result = ERROR_INVALID_STATE;
+        } else {
+            const DWORD wait = WaitForSingleObject(g_guestExitEvent, INFINITE);
+            if (wait != WAIT_OBJECT_0)
+                result = GetLastError();
+        }
     }
 
     // Detach only callbacks whose attach invocation completed, in reverse order.

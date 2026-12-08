@@ -117,22 +117,27 @@ BOOL XboxKernelGpuWriteRegister(uint32_t offset, uint32_t width, uint64_t value)
 BOOL XboxKernelGpuSubmitMethod(uint32_t subchannel, uint32_t method, uint32_t parameter) {
     return Call(XboxGpuRpcSubmitMethod, subchannel, method, parameter, 0, nullptr) ? TRUE : FALSE;
 }
-BOOL XboxKernelGpuSubmitDmaPushBuffer(uint32_t channel, uint32_t handle,
-    uint32_t get, uint32_t put, uint32_t* new_get, uint32_t* methods_submitted) {
-    if (channel > 31u || (get & 3u) || (put & 3u) || get > put)
-        return FALSE;
-    uint64_t result = 0;
-    if (!Call(XboxGpuRpcSubmitDmaPushBuffer, channel, handle, get, put, &result))
-        return FALSE;
-    if (new_get) *new_get = static_cast<uint32_t>(result);
-    if (methods_submitted) *methods_submitted = static_cast<uint32_t>(result >> 32);
-    return TRUE;
-}
 BOOL XboxKernelGpuFlush(void) {
     return Call(XboxGpuRpcFlush, 0, 0, 0, 0, nullptr) ? TRUE : FALSE;
 }
 BOOL XboxKernelGpuReadVram(uint32_t offset, void* destination, uint32_t length) {
     return CallBuffer(XboxGpuRpcReadVram, offset, destination, length, false) ? TRUE : FALSE;
+}
+BOOL XboxKernelGpuReadVramRange(uint32_t offset, void* destination, uint32_t length) {
+    const uint64_t end = static_cast<uint64_t>(offset) + length;
+    if ((!destination && length) || end > XBOX_GPU_SHARED_VRAM_SIZE)
+        return FALSE;
+    auto* output = static_cast<uint8_t*>(destination);
+    uint32_t completed = 0;
+    while (completed < length) {
+        const uint32_t remaining = length - completed;
+        const uint32_t chunk = remaining > XBOX_GPU_RPC_MAX_TRANSFER
+            ? XBOX_GPU_RPC_MAX_TRANSFER : remaining;
+        if (!XboxKernelGpuReadVram(offset + completed, output + completed, chunk))
+            return FALSE;
+        completed += chunk;
+    }
+    return TRUE;
 }
 BOOL XboxKernelGpuWriteVram(uint32_t offset, const void* source, uint32_t length) {
     return CallBuffer(XboxGpuRpcWriteVram, offset, const_cast<void*>(source), length, true) ? TRUE : FALSE;

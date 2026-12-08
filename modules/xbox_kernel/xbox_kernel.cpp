@@ -4,9 +4,11 @@
 #include "../xbe_loader/xbe_backend_api.h"
 #include "../../guest32/guest_protocol.h"
 #include "../../guest32/kernel_gpu_service_protocol.h"
+#include "../../guest32/kernel_physical_memory.h"
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -20,6 +22,9 @@ struct BackendContext {
     HANDLE gpuThread = nullptr;
     HANDLE gpuMemoryMapping = nullptr;
     std::uint8_t* hostGpuMemoryView = nullptr;
+    HANDLE physicalMemoryMapping = nullptr;
+    std::uint8_t* hostPhysicalMemoryView = nullptr;
+    std::wstring physicalMemoryMappingName;
     PROCESS_INFORMATION process{};
     std::wstring mappingName;
     std::wstring pipeName;
@@ -33,6 +38,9 @@ struct BackendContext {
     int lastReserveResult = 0;
     DWORD lastReserveWin32Error = ERROR_SUCCESS;
     DWORD lastReserveChildExitCode = 0;
+    std::uint32_t gpuStats[9]{};
+    std::uint32_t gpuSurface[10]{};
+    bool gpuDiagnosticsValid = false;
 };
 BackendContext g_context;
 std::mutex g_mutex;
@@ -101,10 +109,11 @@ bool RuntimeEepromPath(std::wstring& path) {
 using GpuReadRegisterFn = uint64_t (__cdecl*)(uint32_t, unsigned int);
 using GpuWriteRegisterFn = int (__cdecl*)(uint32_t, uint64_t, unsigned int);
 using GpuSubmitMethodFn = int (__cdecl*)(uint32_t, uint32_t, uint32_t);
-using GpuSubmitDmaPushBufferFn = int (__cdecl*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*);
 using GpuFlushFn = void (__cdecl*)();
 using GpuMemoryReadFn = int (__cdecl*)(uint32_t, void*, uint32_t);
 using GpuMemoryWriteFn = int (__cdecl*)(uint32_t, const void*, uint32_t);
+using GpuGetStatsFn = int (__cdecl*)(void*);
+using GpuGetSurfaceInfoFn = int (__cdecl*)(void*);
 
 bool GpuRangeFits(uint32_t offset, uint32_t length) {
     return uint64_t(offset) + uint64_t(length) <= 0x100000000ull;
@@ -161,12 +170,24 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
         provider ? GetProcAddress(provider, "ModuleStartWithMemory") : nullptr);
     const auto providerStop = reinterpret_cast<void (__cdecl*)()>(
         provider ? GetProcAddress(provider, "ModuleStop") : nullptr);
+    using ProviderBindPhysicalMemoryFn = int (__cdecl*)(uint32_t, void*, uint32_t);
+    const auto bindPhysicalMemory = reinterpret_cast<ProviderBindPhysicalMemoryFn>(
+        provider ? GetProcAddress(provider, "XboxNV2A_BindGuestPhysicalMemory") : nullptr);
     using ProviderInitializeRendererFn = int (__cdecl*)(HWND, uint32_t, uint32_t);
     const auto initializeRenderer = reinterpret_cast<ProviderInitializeRendererFn>(
         provider ? GetProcAddress(provider, "XboxNV2A_InitializeRenderer") : nullptr);
     if (provider && providerStart && context->hostGpuMemoryView &&
         providerStart(context->hostGpuMemoryView, XBOX_GPU_SHARED_MEMORY_SIZE) == 0) {
         providerStarted = true;
+        if (!bindPhysicalMemory || !context->hostPhysicalMemoryView ||
+            bindPhysicalMemory(XBOX_GUEST_PHYSICAL_RAM_BASE,
+                context->hostPhysicalMemoryView, XBOX_GUEST_PHYSICAL_RAM_SIZE) != 0) {
+            Log(L"NV2A provider could not bind the kernel-owned guest physical RAM section.");
+            if (providerStop) providerStop();
+            providerStarted = false;
+        } else {
+            Log(L"NV2A provider bound the kernel-owned 64 MiB guest physical RAM section for PCI/AGP DMA.");
+        }
     } else if (provider) {
         Log(L"NV2A provider could not attach to the shared GPU memory section.");
     } else {
@@ -194,8 +215,6 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
         providerStarted ? GetProcAddress(provider, "XboxNV2A_WriteRegister") : nullptr);
     const auto submitMethod = reinterpret_cast<GpuSubmitMethodFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_SubmitMethod") : nullptr);
-    const auto submitDmaPushBuffer = reinterpret_cast<GpuSubmitDmaPushBufferFn>(
-        providerStarted ? GetProcAddress(provider, "XboxNV2A_SubmitDMAPushBuffer") : nullptr);
     const auto flush = reinterpret_cast<GpuFlushFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_Flush") : nullptr);
     const auto readVram = reinterpret_cast<GpuMemoryReadFn>(
@@ -206,8 +225,12 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
         providerStarted ? GetProcAddress(provider, "XboxNV2A_ReadRAMIN") : nullptr);
     const auto writeRamin = reinterpret_cast<GpuMemoryWriteFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_WriteRAMIN") : nullptr);
+    const auto getStats = reinterpret_cast<GpuGetStatsFn>(
+        providerStarted ? GetProcAddress(provider, "XboxNV2A_GetStats") : nullptr);
+    const auto getSurfaceInfo = reinterpret_cast<GpuGetSurfaceInfoFn>(
+        providerStarted ? GetProcAddress(provider, "XboxNV2A_GetSurfaceInfo") : nullptr);
     const bool providerReady = providerStarted && rendererReady && readRegister && writeRegister &&
-        submitMethod && submitDmaPushBuffer && flush && readVram && writeVram && readRamin && writeRamin;
+        submitMethod && flush && readVram && writeVram && readRamin && writeRamin;
     if (providerStarted && !providerReady) {
         Log(L"NV2A provider is missing one or more required C ABI exports.");
         if (providerStop) providerStop();
@@ -264,23 +287,6 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
                 response.status = submitMethod(request.arg0, request.arg1, request.arg2) == 0
                     ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
             break;
-        case XboxGpuRpcSubmitDmaPushBuffer: {
-            if (request.payload_size != 0) goto cleanup;
-            if (request.arg0 > 31u) {
-                response.status = ERROR_INVALID_PARAMETER;
-                break;
-            }
-            if (submitDmaPushBuffer) {
-                uint32_t newGet = request.arg2;
-                uint32_t methodsSubmitted = 0;
-                const int result = submitDmaPushBuffer(
-                    request.arg0, request.arg1, request.arg2, request.arg3,
-                    &newGet, &methodsSubmitted);
-                response.status = result == 0 ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
-                response.value = (uint64_t(methodsSubmitted) << 32) | newGet;
-            }
-            break;
-        }
         case XboxGpuRpcFlush:
             if (request.payload_size != 0) goto cleanup;
             if (flush) {
@@ -346,6 +352,20 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
             break;
     }
 cleanup:
+    if (providerStarted && flush)
+        flush();
+    if (providerStarted && getStats) {
+        std::uint32_t stats[9]{};
+        std::uint32_t surface[10]{};
+        if (getStats(stats) == 0) {
+            (void)(getSurfaceInfo && getSurfaceInfo(surface) == 0);
+            std::memcpy(context->gpuStats, stats, sizeof(stats));
+            std::memcpy(context->gpuSurface, surface, sizeof(surface));
+            context->gpuDiagnosticsValid = true;
+        }
+    }
+    if (providerStarted && bindPhysicalMemory)
+        (void)bindPhysicalMemory(0u, nullptr, 0u);
     if (providerStarted && providerStop) providerStop();
     if (rendererWindow) DestroyWindow(rendererWindow);
     if (provider) FreeLibrary(provider);
@@ -368,6 +388,9 @@ void StopGpuService(BackendContext& context) {
 
 void ResetContextHandles(BackendContext& context) {
     StopGpuService(context);
+    context.gpuDiagnosticsValid = false;
+    std::memset(context.gpuStats, 0, sizeof(context.gpuStats));
+    std::memset(context.gpuSurface, 0, sizeof(context.gpuSurface));
     if (context.pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(context.pipe);
         context.pipe = INVALID_HANDLE_VALUE;
@@ -388,6 +411,14 @@ void ResetContextHandles(BackendContext& context) {
         UnmapViewOfFile(context.hostGpuMemoryView);
         context.hostGpuMemoryView = nullptr;
     }
+    if (context.hostPhysicalMemoryView) {
+        UnmapViewOfFile(context.hostPhysicalMemoryView);
+        context.hostPhysicalMemoryView = nullptr;
+    }
+    if (context.physicalMemoryMapping) {
+        CloseHandle(context.physicalMemoryMapping);
+        context.physicalMemoryMapping = nullptr;
+    }
     if (context.gpuMemoryMapping) {
         CloseHandle(context.gpuMemoryMapping);
         context.gpuMemoryMapping = nullptr;
@@ -400,6 +431,7 @@ void ResetContextHandles(BackendContext& context) {
     context.pipeName.clear();
     context.gpuPipeName.clear();
     context.gpuMemoryMappingName.clear();
+    context.physicalMemoryMappingName.clear();
     context.titlePath.clear();
     context.base = context.size = 0;
     context.importsResolved = false;
@@ -531,6 +563,29 @@ int __cdecl ReserveImage(std::uint32_t guestBase, std::uint32_t imageSize,
         return 5;
     }
 
+    // Dedicated 64 MiB guest physical RAM section; never alias the XBE image.
+    context.physicalMemoryMappingName = L"Local\\XboxRuntime_GUEST_RAM_" + suffix;
+    context.physicalMemoryMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+        PAGE_READWRITE, 0, XBOX_GUEST_PHYSICAL_RAM_SIZE,
+        context.physicalMemoryMappingName.c_str());
+    if (!context.physicalMemoryMapping) {
+        const DWORD error = GetLastError();
+        context.lastReserveResult = 5;
+        context.lastReserveWin32Error = error;
+        ResetContextHandles(context);
+        return 5;
+    }
+    context.hostPhysicalMemoryView = static_cast<std::uint8_t*>(MapViewOfFile(
+        context.physicalMemoryMapping, FILE_MAP_ALL_ACCESS, 0, 0,
+        XBOX_GUEST_PHYSICAL_RAM_SIZE));
+    if (!context.hostPhysicalMemoryView) {
+        const DWORD error = GetLastError();
+        context.lastReserveResult = 5;
+        context.lastReserveWin32Error = error;
+        ResetContextHandles(context);
+        return 5;
+    }
+
     std::wstring directory;
     std::wstring eeprom;
     if (!ModuleDirectory(directory) || !RuntimeEepromPath(eeprom)) {
@@ -553,6 +608,7 @@ int __cdecl ReserveImage(std::uint32_t guestBase, std::uint32_t imageSize,
         L" --pipe " + Quote(context.pipeName) +
         L" --gpu-pipe " + Quote(context.gpuPipeName) +
         L" --gpu-memory " + Quote(context.gpuMemoryMappingName) +
+        L" --physical-memory " + Quote(context.physicalMemoryMappingName) +
         L" --mapping " + Quote(context.mappingName) +
         L" --base " + Quote(std::to_wstring(guestBase)) +
         L" --size " + Quote(std::to_wstring(imageSize)) +
@@ -809,6 +865,9 @@ extern "C" int __cdecl XboxKernelWaitForGuestExit(
     *eax = reply.eax; *ebx = reply.ebx; *ecx = reply.ecx; *edx = reply.edx;
     *esi = reply.esi; *edi = reply.edi; *ebp = reply.ebp; *esp = reply.esp;
     context.started = false;
+    // The guest process remains alive after title exit. Stop the provider
+    // explicitly now that the title thread is finished, flushing readback.
+    StopGpuService(context);
     return ERROR_SUCCESS;
 }
 
@@ -834,6 +893,25 @@ extern "C" int __cdecl XboxKernelSetGuestTitlePath(const wchar_t* path) {
     if (g_context.process.hProcess || g_context.mapping) return 2;
     g_context.titlePath = path;
     return 0;
+}
+extern "C" int __cdecl XboxKernelGetGpuDiagnostics(
+    std::uint32_t* stats, std::uint32_t* surface) {
+    if (!stats || !surface) return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_context.gpuDiagnosticsValid) return ERROR_NOT_READY;
+    std::memcpy(stats, g_context.gpuStats, sizeof(g_context.gpuStats));
+    std::memcpy(surface, g_context.gpuSurface, sizeof(g_context.gpuSurface));
+    return ERROR_SUCCESS;
+}
+extern "C" int __cdecl XboxKernelReadGpuVram(
+    std::uint32_t offset, void* destination, std::uint32_t length) {
+    if (!destination || !length ||
+        std::uint64_t(offset) + length > XBOX_GPU_SHARED_VRAM_SIZE)
+        return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_context.hostGpuMemoryView) return ERROR_INVALID_STATE;
+    std::memcpy(destination, g_context.hostGpuMemoryView + offset, length);
+    return ERROR_SUCCESS;
 }
 extern "C" int __cdecl XboxKernelGetLastReserveDiagnostic(
     int* reserveResult, DWORD* win32Error, DWORD* childExitCode) {
