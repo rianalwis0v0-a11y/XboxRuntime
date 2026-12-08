@@ -54,11 +54,145 @@ uint32_t StoreSocket(SOCKET socket) {
     closesocket(socket);
     return 0;
 }
-// DNS is delegated to the Windows resolver so the guest inherits the host's
-// configured DNS servers, search suffixes and policy. Service-specific DNS
-// (including Insignia) belongs to the separately configured service layer.
+// Insignia's documented primary DNS. Override with
+// XBOX_RUNTIME_INSIGNIA_DNS when using a LAN insigniaDNS forwarder.
+constexpr const char* kDefaultInsigniaDns = "46.101.64.175";
+
+bool ReadDnsName(const uint8_t* packet, size_t length, size_t& offset) {
+    size_t cursor = offset;
+    bool jumped = false;
+    size_t consumed = 0;
+    for (size_t steps = 0; steps < 128 && cursor < length; ++steps) {
+        const uint8_t label = packet[cursor++];
+        if ((label & 0xC0u) == 0xC0u) {
+            if (cursor >= length) return false;
+            const size_t pointer = (size_t(label & 0x3Fu) << 8) | packet[cursor++];
+            if (pointer >= length) return false;
+            if (!jumped) consumed = cursor - offset;
+            cursor = pointer;
+            jumped = true;
+            continue;
+        }
+        if (label & 0xC0u) return false;
+        if (!label) {
+            if (!jumped) consumed = cursor - offset;
+            offset += consumed;
+            return true;
+        }
+        if (label > 63 || cursor + label > length) return false;
+        cursor += label;
+    }
+    return false;
+}
+
+bool QueryInsigniaDnsA(const char* hostname, uint32_t& ipv4) {
+    if (!hostname || !*hostname) return false;
+    const size_t hostLength = std::strlen(hostname);
+    if (hostLength > 253 || std::strchr(hostname, '.') == nullptr ||
+        hostname[hostLength - 1] == '.') return false;
+
+    char dnsServer[64]{};
+    DWORD configured = GetEnvironmentVariableA(
+        "XBOX_RUNTIME_INSIGNIA_DNS", dnsServer, static_cast<DWORD>(sizeof(dnsServer)));
+    if (!configured || configured >= sizeof(dnsServer))
+        strcpy_s(dnsServer, kDefaultInsigniaDns);
+    IN_ADDR serverAddress{};
+    if (InetPtonA(AF_INET, dnsServer, &serverAddress) != 1) return false;
+
+    uint8_t query[512]{};
+    const uint16_t id = static_cast<uint16_t>(GetTickCount() ^ GetCurrentThreadId());
+    query[0] = static_cast<uint8_t>(id >> 8);
+    query[1] = static_cast<uint8_t>(id);
+    query[2] = 0x01; // recursion desired
+    query[5] = 0x01; // one question
+    size_t pos = 12;
+    size_t labelStart = 0;
+    while (labelStart < hostLength) {
+        size_t labelEnd = labelStart;
+        while (labelEnd < hostLength && hostname[labelEnd] != '.') ++labelEnd;
+        const size_t labelLength = labelEnd - labelStart;
+        if (!labelLength || labelLength > 63 || pos + labelLength + 5 >= sizeof(query))
+            return false;
+        query[pos++] = static_cast<uint8_t>(labelLength);
+        for (size_t i = labelStart; i < labelEnd; ++i)
+            query[pos++] = static_cast<uint8_t>(hostname[i]);
+        labelStart = labelEnd + 1;
+    }
+    query[pos++] = 0;
+    query[pos++] = 0; query[pos++] = 1; // A
+    query[pos++] = 0; query[pos++] = 1; // IN
+
+    SOCKET dns = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (dns == INVALID_SOCKET) return false;
+    DWORD timeout = 1800;
+    setsockopt(dns, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(dns, SOL_SOCKET, SO_SNDTIMEO,
+        reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+
+    sockaddr_in destination{};
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons(53);
+    destination.sin_addr = serverAddress;
+    bool found = false;
+    if (sendto(dns, reinterpret_cast<const char*>(query), static_cast<int>(pos), 0,
+            reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)) ==
+            static_cast<int>(pos)) {
+        uint8_t response[4096]{};
+        sockaddr_in source{};
+        int sourceLength = sizeof(source);
+        const int received = recvfrom(dns, reinterpret_cast<char*>(response),
+            static_cast<int>(sizeof(response)), 0,
+            reinterpret_cast<sockaddr*>(&source), &sourceLength);
+        if (received >= 12 && source.sin_addr.s_addr == serverAddress.s_addr &&
+            source.sin_port == htons(53) &&
+            response[0] == query[0] && response[1] == query[1] &&
+            (response[2] & 0x80u) && !(response[2] & 0x02u) &&
+            (response[3] & 0x0Fu) == 0 &&
+            response[4] == 0 && response[5] == 1) {
+            size_t cursor = 12;
+            if (ReadDnsName(response, static_cast<size_t>(received), cursor) &&
+                cursor + 4 <= static_cast<size_t>(received)) {
+                cursor += 4; // question type and class
+                const uint16_t answers = static_cast<uint16_t>(
+                    (uint16_t(response[6]) << 8) | response[7]);
+                for (uint16_t i = 0; i < answers && cursor < static_cast<size_t>(received); ++i) {
+                    if (!ReadDnsName(response, static_cast<size_t>(received), cursor) ||
+                        cursor + 10 > static_cast<size_t>(received)) break;
+                    const uint16_t rrType = static_cast<uint16_t>(
+                        (uint16_t(response[cursor]) << 8) | response[cursor + 1]);
+                    const uint16_t rrClass = static_cast<uint16_t>(
+                        (uint16_t(response[cursor + 2]) << 8) | response[cursor + 3]);
+                    const uint16_t dataLength = static_cast<uint16_t>(
+                        (uint16_t(response[cursor + 8]) << 8) | response[cursor + 9]);
+                    cursor += 10;
+                    if (cursor + dataLength > static_cast<size_t>(received)) break;
+                    if (rrType == 1 && rrClass == 1 && dataLength == 4) {
+                        std::memcpy(&ipv4, response + cursor, sizeof(ipv4));
+                        found = true;
+                        break;
+                    }
+                    cursor += dataLength;
+                }
+            }
+        }
+    }
+    closesocket(dns);
+    return found;
+}
+
 bool Resolve(const char* hostname, uint16_t port, int type, sockaddr_in& address) {
     if (!hostname || !*hostname) return false;
+    uint32_t insigniaAddress = 0;
+    if (QueryInsigniaDnsA(hostname, insigniaAddress)) {
+        address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = insigniaAddress;
+        address.sin_port = htons(port);
+        return true;
+    }
+    // Keep local names and non-Insignia destinations usable if the service
+    // resolver has no record or is unreachable.
     ADDRINFOA hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = type;
