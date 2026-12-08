@@ -12,6 +12,7 @@ on:
     branches:
       - work/xbox-networking-integration
       - work/xbox-network-translation
+      - work/live-usb-disc-boot
   workflow_dispatch:
 
 concurrency:
