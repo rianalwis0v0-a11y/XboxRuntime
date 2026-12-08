@@ -27,7 +27,7 @@ struct Entry {
     bool directory = false;
 };
 struct Volume {
-    std::ifstream file;
+    HANDLE file = INVALID_HANDLE_VALUE;
     uint64_t imageSize = 0;
     uint64_t partition = 0;
     uint32_t rootSector = 0;
@@ -58,10 +58,20 @@ std::string Normalize(const char* path) {
     return out;
 }
 bool ReadAt(Volume& v, uint64_t offset, void* buffer, size_t bytes) {
-    if (!RangeOK(offset, bytes, v.imageSize) || bytes > size_t(std::numeric_limits<std::streamsize>::max())) return false;
-    v.file.clear();
-    v.file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    return bool(v.file) && bool(v.file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(bytes)));
+    if (v.file == INVALID_HANDLE_VALUE || !RangeOK(offset, bytes, v.imageSize) || offset > uint64_t(INT64_MAX)) return false;
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(v.file, position, nullptr, FILE_BEGIN)) return false;
+    uint8_t* out = static_cast<uint8_t*>(buffer);
+    size_t remaining = bytes;
+    while (remaining) {
+        DWORD amount = static_cast<DWORD>((std::min)(remaining, size_t(1u << 20)));
+        DWORD received = 0;
+        if (!ReadFile(v.file, out, amount, &received, nullptr) || received != amount) return false;
+        out += received;
+        remaining -= received;
+    }
+    return true;
 }
 bool ParseDescriptor(Volume& v, uint64_t partition) {
     uint8_t descriptor[kSector]{};
@@ -126,7 +136,8 @@ bool ParseDirectory(Volume& v, const std::string& parent, uint32_t sector, uint3
     return true;
 }
 void CloseUnlocked() {
-    g_volume.file.close();
+    if (g_volume.file != INVALID_HANDLE_VALUE) CloseHandle(g_volume.file);
+    g_volume.file = INVALID_HANDLE_VALUE;
     g_volume.entries.clear();
     g_volume.open = false;
     g_volume.imageSize = g_volume.partition = 0;
@@ -154,15 +165,18 @@ extern "C" int __cdecl XDVDFS_OpenImage(const wchar_t* imagePath, XDVDFS_VOLUME_
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_started) return 2;
     CloseUnlocked();
-    g_volume.file.open(imagePath, std::ios::binary);
-    if (!g_volume.file) return 3;
-    g_volume.file.seekg(0, std::ios::end);
-    const auto end = g_volume.file.tellg();
-    if (end < 0) { CloseUnlocked(); return 4; }
-    g_volume.imageSize = static_cast<uint64_t>(end);
+    // Regular images and physical optical devices share one read-only
+    // random-access handle. For a DVD drive, imagePath is e.g. \\\\.\\D:.
+    g_volume.file = CreateFileW(imagePath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (g_volume.file == INVALID_HANDLE_VALUE) return 3;
+    LARGE_INTEGER end{};
+    if (!GetFileSizeEx(g_volume.file, &end) || end.QuadPart < 0) { CloseUnlocked(); return 4; }
+    g_volume.imageSize = static_cast<uint64_t>(end.QuadPart);
 
-    // Raw XISO and original Xbox XGD1 game-partition layouts.
-    const uint64_t candidates[] = { 0, 0x18300000ull };
+    // Raw XISO and common redump/original-Xbox game-partition layouts.
+    const uint64_t candidates[] = { 0, 0x02080000ull, 0x0FD90000ull, 0x18300000ull };
     bool found = false;
     for (uint64_t base : candidates) {
         if (ParseDescriptor(g_volume, base)) { found = true; break; }
@@ -208,6 +222,54 @@ extern "C" int __cdecl XDVDFS_ReadFile(const char* path, uint64_t offset, void* 
     const uint64_t dataOffset = g_volume.partition + uint64_t(e.sector) * kSector + offset;
     if (!ReadAt(g_volume, dataOffset, buffer, count)) return 6;
     *bytesRead = count;
+    return 0;
+}
+extern "C" int __cdecl XDVDFS_ExtractImageW(const wchar_t* destinationRoot) {
+    if (!destinationRoot || !*destinationRoot) return 1;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_started || !g_volume.open) return 2;
+    std::wstring root(destinationRoot);
+    while (root.size() > 3 && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+    if (!CreateDirectoryW(root.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return 3;
+    for (const auto& pair : g_volume.entries) {
+        const Entry& entry = pair.second;
+        std::wstring relative;
+        relative.reserve(pair.first.size());
+        for (char c : pair.first) relative.push_back(c == '/' ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c)));
+        std::wstring output = root + L'\\' + relative;
+        size_t slash = output.find_last_of(L'\\');
+        if (slash != std::wstring::npos) {
+            std::wstring parent = output.substr(0, slash);
+            size_t cursor = root.size();
+            while (cursor < parent.size()) {
+                size_t next = parent.find(L'\\', cursor + 1);
+                if (next == std::wstring::npos) next = parent.size();
+                std::wstring component = parent.substr(0, next);
+                if (!component.empty() && !CreateDirectoryW(component.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return 4;
+                cursor = next;
+            }
+        }
+        if (entry.directory) {
+            if (!CreateDirectoryW(output.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return 5;
+            continue;
+        }
+        HANDLE destination = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (destination == INVALID_HANDLE_VALUE) return 6;
+        uint64_t offset = 0;
+        bool ok = true;
+        std::vector<uint8_t> buffer(1024 * 1024);
+        while (offset < entry.size) {
+            uint32_t amount = static_cast<uint32_t>((std::min)(uint64_t(buffer.size()), uint64_t(entry.size) - offset));
+            const uint64_t source = g_volume.partition + uint64_t(entry.sector) * kSector + offset;
+            if (!ReadAt(g_volume, source, buffer.data(), amount)) { ok = false; break; }
+            DWORD written = 0;
+            if (!WriteFile(destination, buffer.data(), amount, &written, nullptr) || written != amount) { ok = false; break; }
+            offset += amount;
+        }
+        if (ok) ok = FlushFileBuffers(destination) != FALSE;
+        CloseHandle(destination);
+        if (!ok) return 7;
+    }
     return 0;
 }
 BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }
