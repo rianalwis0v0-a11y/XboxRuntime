@@ -7,6 +7,7 @@
 #include "main.h"
 
 #include <string>
+#include <cstdint>
 #include <algorithm>
 #include <cwchar>
 #include <vector>
