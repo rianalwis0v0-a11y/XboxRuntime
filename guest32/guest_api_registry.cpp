@@ -1,11 +1,9 @@
 #include "guest_api_registry.h"
 #include "xnet_compat.h"
-#include "directsound_compat.h"
 
 #include <cstring>
 #include <cstdint>
 #include <iterator>
-#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -22,19 +20,64 @@ struct Entry {
 };
 #define GUEST_API(symbol) { #symbol, GuestAddress(&symbol) }
 const Entry kGuestApis[] = {
-    GUEST_API(DirectSoundCreate),
-    GUEST_API(DirectSoundCreate8),
+    GUEST_API(XWSAStartup),
+    GUEST_API(XWSACleanup),
+    GUEST_API(XSocketWSAGetLastError),
+    GUEST_API(XWSASetLastError),
+    GUEST_API(XWSACreateEvent),
+    GUEST_API(XWSACloseEvent),
+    GUEST_API(XWSASetEvent),
+    GUEST_API(XWSAResetEvent),
+    GUEST_API(XWSAWaitForMultipleEvents),
+    GUEST_API(XWSAFDIsSet),
+    GUEST_API(XWSAEventSelect),
+    GUEST_API(XSocketWSACreateEvent),
+    GUEST_API(XSocketWSACloseEvent),
+    GUEST_API(XSocketWSASetEvent),
+    GUEST_API(XSocketWSAResetEvent),
+    GUEST_API(XSocketWSAWaitForMultipleEvents),
+    GUEST_API(XSocketWSAFDIsSet),
+    GUEST_API(XSocketWSAEventSelect),
+    GUEST_API(XSocketWSASetLastError),
     GUEST_API(XNetStartup),
     GUEST_API(XNetCleanup),
     GUEST_API(XNetDnsLookup),
     GUEST_API(XNetDnsRelease),
+    GUEST_API(XNetQosListen),
+    GUEST_API(XNetQosLookup),
+    GUEST_API(XNetQosServiceLookup),
+    GUEST_API(XNetQosRelease),
+    GUEST_API(XNetQosGetListenStats),
+    GUEST_API(XNetRandom),
+    GUEST_API(XNetCreateKey),
+    GUEST_API(XNetRegisterKey),
+    GUEST_API(XNetUnregisterKey),
+    GUEST_API(XNetXnAddrToInAddr),
+    GUEST_API(XNetInAddrToXnAddr),
+    GUEST_API(XNetUnregisterInAddr),
+    GUEST_API(XNetTsAddrToInAddr),
     GUEST_API(XNetInAddrToString),
     GUEST_API(XNetServerToInAddr),
     GUEST_API(XNetInAddrToServer),
     GUEST_API(XNetGetEthernetLinkStatus),
     GUEST_API(XNetGetTitleXnAddr),
+    GUEST_API(XNetGetDebugXnAddr),
+    GUEST_API(XNetGetXnAddrPlatform),
+    GUEST_API(XNetGetBroadcastVersionStatus),
+    GUEST_API(XNetGetSystemLinkPort),
+    GUEST_API(XNetSetSystemLinkPort),
     GUEST_API(XSocketCreate),
+    GUEST_API(XCreateSocket),
+    GUEST_API(XSocketWSAGetOverlappedResult),
+    GUEST_API(XSocketWSACancelOverlappedIO),
+    GUEST_API(XSocketWSARecv),
+    GUEST_API(XSocketWSARecvFrom),
+    GUEST_API(XSocketWSASend),
+    GUEST_API(XSocketWSASendTo),
     GUEST_API(XSocketClose),
+    GUEST_API(XSocketSelect),
+    GUEST_API(XSocketGetLastError),
+    GUEST_API(XSocketSetLastError),
     GUEST_API(XSocketBind),
     GUEST_API(XSocketConnect),
     GUEST_API(XSocketListen),
@@ -49,6 +92,7 @@ const Entry kGuestApis[] = {
     GUEST_API(XSocketRecv),
     GUEST_API(XSocketSendTo),
     GUEST_API(XSocketRecvFrom),
+    GUEST_API(XSocketInet_Addr),
     GUEST_API(XSocketHTONL),
     GUEST_API(XSocketNTOHL),
     GUEST_API(XSocketHTONS),
@@ -76,7 +120,7 @@ bool GuestRange(std::uint32_t base, std::uint32_t size,
     return address >= base &&
         std::uint64_t(address) + bytes <= std::uint64_t(base) + size;
 }
-bool IsSupportedNonKernelLibrary(std::uint32_t base, std::uint32_t size,
+bool IsXnetLibrary(std::uint32_t base, std::uint32_t size,
                    std::uint32_t address) noexcept {
     if (!GuestRange(base, size, address, 2)) return false;
     const wchar_t* name = reinterpret_cast<const wchar_t*>(
@@ -93,8 +137,7 @@ bool IsSupportedNonKernelLibrary(std::uint32_t base, std::uint32_t size,
     }
     if (n + 1 == std::size(ascii) || name[n] != L'\0') return false;
     const std::wstring value(ascii);
-    return value == L"XNET" || value == L"XNET.DLL" ||
-           value == L"DSOUND" || value == L"DSOUND.DLL";
+    return value == L"XNET" || value == L"XNET.DLL";
 }
 }
 
@@ -131,7 +174,7 @@ extern "C" bool __cdecl XboxGuestResolveNonKernelImports(
             break;
         }
         if (!descriptor.wideCharName ||
-            !IsSupportedNonKernelLibrary(imageBase, imageSize, descriptor.wideCharName) ||
+            !IsXnetLibrary(imageBase, imageSize, descriptor.wideCharName) ||
             !GuestRange(imageBase, imageSize, descriptor.firstThunk, 4))
             return false;
 
@@ -151,7 +194,7 @@ extern "C" bool __cdecl XboxGuestResolveNonKernelImports(
                 terminatedThunks = true;
                 break;
             }
-            // Named XNet and DSOUND imports are supported. Ordinal imports require an
+            // XNet's named imports are supported. Ordinal imports require an
             // authoritative per-library ordinal map and are intentionally rejected.
             if (importNameAddress & 0x80000000u) return false;
             // PE-derived XBE thunk data may be represented as an image VA or
