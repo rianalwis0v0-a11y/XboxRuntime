@@ -73,6 +73,24 @@ bool ReadVirtual32(const std::uint8_t* file, std::size_t fileSize,
     return true;
 }
 
+bool ReadVirtualCString(const std::uint8_t* file, std::size_t fileSize,
+                       const Image& image, std::uint32_t address,
+                       std::size_t maximumLength) noexcept {
+    if (address == 0 || maximumLength == 0) return false;
+    for (std::size_t i = 0; i < maximumLength; ++i) {
+        const std::uint64_t current =
+            static_cast<std::uint64_t>(address) + i;
+        if (current > (std::numeric_limits<std::uint32_t>::max)())
+            return false;
+        std::uint8_t value = 0;
+        if (!ReadVirtualByte(file, fileSize, image,
+                             static_cast<std::uint32_t>(current), &value))
+            return false;
+        if (value == 0) return i != 0;
+    }
+    return false;
+}
+
 bool VaRangeToFile(std::uint32_t address, std::uint32_t base,
                    std::uint32_t headerSize, std::size_t length,
                    std::size_t fileSize, std::size_t* offset) noexcept {
@@ -277,6 +295,64 @@ Result Parse(const std::uint8_t* file, std::size_t fileSize,
     }
 
 
+    // Validate the non-kernel import descriptor list before handing it to
+    // the execution backend. Each descriptor contains an image-name VA,
+    // import count, and thunk-array VA; a zero thunk-array VA terminates the
+    // descriptor list. Bound both dimensions so malformed XBEs cannot make a
+    // backend walk arbitrary guest memory.
+    if (parsed.nonKernelImportDirectoryAddress != 0) {
+        constexpr std::uint32_t kImportDescriptorSize = 12u;
+        constexpr std::uint32_t kMaximumImportDescriptors = 128u;
+        constexpr std::uint32_t kMaximumImportsPerDescriptor = 4096u;
+        bool terminated = false;
+        for (std::uint32_t descriptorIndex = 0;
+             descriptorIndex < kMaximumImportDescriptors; ++descriptorIndex) {
+            const std::uint64_t descriptorAddress =
+                static_cast<std::uint64_t>(parsed.nonKernelImportDirectoryAddress) +
+                static_cast<std::uint64_t>(descriptorIndex) * kImportDescriptorSize;
+            if (descriptorAddress > (std::numeric_limits<std::uint32_t>::max)())
+                break;
+            const auto descriptor = static_cast<std::uint32_t>(descriptorAddress);
+            std::uint32_t imageName = 0;
+            std::uint32_t importCount = 0;
+            std::uint32_t thunkAddress = 0;
+            if (!ReadVirtual32(file, fileSize, parsed, descriptor, &imageName) ||
+                !ReadVirtual32(file, fileSize, parsed, descriptor + 4u, &importCount) ||
+                !ReadVirtual32(file, fileSize, parsed, descriptor + 8u, &thunkAddress))
+                return {Error::InvalidImportDirectory, descriptor};
+            if (thunkAddress == 0) {
+                terminated = true;
+                break;
+            }
+            if (imageName == 0 || importCount == 0 ||
+                importCount > kMaximumImportsPerDescriptor ||
+                !ReadVirtualCString(file, fileSize, parsed, imageName, 260u))
+                return {Error::InvalidImportDirectory, descriptor};
+            bool thunkTerminated = false;
+            for (std::uint32_t thunkIndex = 0;
+                 thunkIndex <= importCount; ++thunkIndex) {
+                const std::uint64_t thunkVa =
+                    static_cast<std::uint64_t>(thunkAddress) +
+                    static_cast<std::uint64_t>(thunkIndex) * 4u;
+                if (thunkVa > (std::numeric_limits<std::uint32_t>::max)())
+                    break;
+                std::uint32_t thunk = 0;
+                if (!ReadVirtual32(file, fileSize, parsed,
+                                   static_cast<std::uint32_t>(thunkVa), &thunk))
+                    break;
+                if (thunk == 0) {
+                    thunkTerminated = true;
+                    break;
+                }
+            }
+            if (!thunkTerminated)
+                return {Error::InvalidImportDirectory, thunkAddress};
+        }
+        if (!terminated)
+            return {Error::InvalidImportDirectory,
+                    parsed.nonKernelImportDirectoryAddress};
+    }
+
     const auto entryInExecutableSection = [&parsed](std::uint32_t entry) noexcept {
         for (std::uint32_t i = 0; i < parsed.sectionCount; ++i) {
             const Section& s = parsed.sections[i];
@@ -352,6 +428,35 @@ Result Parse(const std::uint8_t* file, std::size_t fileSize,
             (callbackAddress != 0 &&
              !IsVirtualRangeMapped(parsed, callbackAddress, sizeof(std::uint32_t))))
             return {Error::InvalidSection, parsed.tlsAddress};
+
+        // The callback field points to a null-terminated array of guest
+        // function VAs, not directly to a callback. Validate every element
+        // and require the terminator to occur within a strict bound.
+        if (callbackAddress != 0) {
+            constexpr std::uint32_t kMaximumTlsCallbacks = 64u;
+            bool callbacksTerminated = false;
+            for (std::uint32_t i = 0; i < kMaximumTlsCallbacks; ++i) {
+                const std::uint64_t callbackSlot =
+                    static_cast<std::uint64_t>(callbackAddress) +
+                    static_cast<std::uint64_t>(i) * sizeof(std::uint32_t);
+                if (callbackSlot >
+                    (std::numeric_limits<std::uint32_t>::max)())
+                    break;
+                std::uint32_t callback = 0;
+                if (!ReadVirtual32(file, fileSize, parsed,
+                                   static_cast<std::uint32_t>(callbackSlot),
+                                   &callback))
+                    break;
+                if (callback == 0) {
+                    callbacksTerminated = true;
+                    break;
+                }
+                if (!entryInExecutableSection(callback))
+                    return {Error::InvalidSection, callback};
+            }
+            if (!callbacksTerminated)
+                return {Error::InvalidSection, callbackAddress};
+        }
     }
 
     if (parsed.kernelThunkAddress != 0) {
