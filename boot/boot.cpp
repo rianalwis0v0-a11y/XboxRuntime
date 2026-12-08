@@ -57,32 +57,19 @@ namespace XboxBoot
 
     static bool GetRuntimeDirectoryPath()
     {
-        // XboxRuntime data directory is expected beside
-        // the Windows folder, e.g. X:\XboxRuntime.
+        // Keep the runtime portable: boot.exe, main.dll and the runtime
+        // modules live together on the USB/device that launched the system.
         std::vector<wchar_t> buffer(32768);
-
-        UINT length = GetWindowsDirectoryW(
-            buffer.data(),
-            static_cast<UINT>(buffer.size())
+        DWORD length = GetModuleFileNameW(
+            nullptr, buffer.data(), static_cast<DWORD>(buffer.size())
         );
-
-        if (length == 0 || length >= buffer.size())
+        if (!length || length >= buffer.size())
             return false;
-
-        std::wstring windowsDirectory(buffer.data(), length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        std::wstring executable(buffer.data(), length);
+        size_t separator = executable.find_last_of(L"\\\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        std::wstring driveRoot =
-            windowsDirectory.substr(0, separator);
-
-        g_runtimeDirectory =
-            JoinPath(driveRoot, L"XboxRuntime");
-
+        g_runtimeDirectory = executable.substr(0, separator);
         return true;
     }
 
@@ -130,7 +117,7 @@ namespace XboxBoot
     const wchar_t* GetMainDllPath()
     {
         static std::wstring path;
-        path = JoinPath(g_systemDirectory, L"main.dll");
+        path = JoinPath(g_runtimeDirectory, L"main.dll");
         return path.c_str();
     }
 
@@ -212,7 +199,7 @@ namespace XboxBoot
             return true;
 
         std::wstring mainPath =
-            JoinPath(g_systemDirectory, L"main.dll");
+            JoinPath(g_runtimeDirectory, L"main.dll");
 
         g_mainModule = LoadLibraryExW(
             mainPath.c_str(),
@@ -340,7 +327,7 @@ namespace XboxBoot
             {
                 MessageBoxW(
                     window,
-                    L"Could not start main.dll from Windows System32.",
+                    L"Could not start main.dll from the XboxRuntime boot folder.",
                     L"XboxRuntime",
                     MB_OK | MB_ICONERROR
                 );
