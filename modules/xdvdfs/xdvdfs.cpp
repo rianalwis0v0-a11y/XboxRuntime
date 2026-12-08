@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -59,18 +60,26 @@ std::string Normalize(const char* path) {
 }
 bool ReadAt(Volume& v, uint64_t offset, void* buffer, size_t bytes) {
     if (v.file == INVALID_HANDLE_VALUE || !RangeOK(offset, bytes, v.imageSize) || offset > uint64_t(INT64_MAX)) return false;
+    if (!bytes) return true;
+    const uint64_t alignedOffset = offset & ~(kSector - 1);
+    const uint64_t skip = offset - alignedOffset;
+    const uint64_t requested = skip + bytes;
+    const uint64_t alignedLength = (requested + kSector - 1) & ~(kSector - 1);
+    if (!RangeOK(alignedOffset, alignedLength, v.imageSize) || alignedLength > SIZE_MAX) return false;
+    std::vector<uint8_t> aligned(static_cast<size_t>(alignedLength));
     LARGE_INTEGER position{};
-    position.QuadPart = static_cast<LONGLONG>(offset);
+    position.QuadPart = static_cast<LONGLONG>(alignedOffset);
     if (!SetFilePointerEx(v.file, position, nullptr, FILE_BEGIN)) return false;
-    uint8_t* out = static_cast<uint8_t*>(buffer);
-    size_t remaining = bytes;
-    while (remaining) {
-        DWORD amount = static_cast<DWORD>((std::min)(remaining, size_t(1u << 20)));
+    size_t done = 0;
+    while (done < aligned.size()) {
+        DWORD amount = static_cast<DWORD>((std::min)(aligned.size() - done, size_t(1u << 20)));
+        amount -= amount % DWORD(kSector);
+        if (!amount) return false;
         DWORD received = 0;
-        if (!ReadFile(v.file, out, amount, &received, nullptr) || received != amount) return false;
-        out += received;
-        remaining -= received;
+        if (!ReadFile(v.file, aligned.data() + done, amount, &received, nullptr) || received != amount) return false;
+        done += received;
     }
+    std::memcpy(buffer, aligned.data() + static_cast<size_t>(skip), bytes);
     return true;
 }
 bool ParseDescriptor(Volume& v, uint64_t partition) {
@@ -172,7 +181,17 @@ extern "C" int __cdecl XDVDFS_OpenImage(const wchar_t* imagePath, XDVDFS_VOLUME_
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (g_volume.file == INVALID_HANDLE_VALUE) return 3;
     LARGE_INTEGER end{};
-    if (!GetFileSizeEx(g_volume.file, &end) || end.QuadPart < 0) { CloseUnlocked(); return 4; }
+    if (!GetFileSizeEx(g_volume.file, &end) || end.QuadPart <= 0) {
+        GET_LENGTH_INFORMATION lengthInfo{};
+        DWORD returned = 0;
+        if (!DeviceIoControl(g_volume.file, IOCTL_DISK_GET_LENGTH_INFO,
+                nullptr, 0, &lengthInfo, sizeof(lengthInfo), &returned, nullptr) ||
+            lengthInfo.Length.QuadPart <= 0) {
+            CloseUnlocked();
+            return 4;
+        }
+        end = lengthInfo.Length;
+    }
     g_volume.imageSize = static_cast<uint64_t>(end.QuadPart);
 
     // Raw XISO and common redump/original-Xbox game-partition layouts.
