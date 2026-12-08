@@ -200,7 +200,7 @@ namespace XboxRuntime
             wchar_t root[] = L"A:\\\\";
             root[0] = static_cast<wchar_t>(L'A' + index);
 
-            if (GetDriveTypeW(root) == DRIVE_NO_ROOT_DIR)
+            if (GetDriveTypeW(root) != DRIVE_FIXED)
                 continue;
 
             const std::wstring driveRoot(root);
@@ -232,32 +232,13 @@ namespace XboxRuntime
 
     static bool SelectTitle(std::wstring& titlePath)
     {
-        // Preselect dashboard.xbe when found, but always let the user choose
-        // any retail or homebrew XBE from any accessible drive.
-        std::wstring dashboard;
-        std::vector<wchar_t> path(32768, L'\0');
-        if (FindDashboard(dashboard) && dashboard.size() < path.size())
+        // A live-USB boot must enter the dashboard automatically; never
+        // stop at a desktop file picker during startup.
+        if (!FindDashboard(titlePath))
         {
-            std::copy(dashboard.begin(), dashboard.end(), path.begin());
-            path[dashboard.size()] = L'\0';
-        }
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize = sizeof(dialog);
-        dialog.lpstrFilter =
-            L"Xbox executable files (*.xbe)\0*.xbe\0All files (*.*)\0*.*\0\0";
-        dialog.lpstrFile = path.data();
-        dialog.nMaxFile = static_cast<DWORD>(path.size());
-        dialog.lpstrTitle = L"Select an Xbox XBE";
-        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
-                       OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
-
-        if (!GetOpenFileNameW(&dialog))
-        {
-            Log(L"No XBE selected.");
+            Log(L"No dashboard XBE found on an internal fixed disk.");
             return false;
         }
-
-        titlePath.assign(path.data());
         return true;
     }
 
