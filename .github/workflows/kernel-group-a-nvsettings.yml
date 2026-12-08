@@ -3,10 +3,12 @@ name: Xbox kernel Group A nonvolatile export tests
 on:
   push:
     branches:
+      - main
       - work/kernel-export-half-a
       - work/kernel-combined-clean-import
   pull_request:
     branches:
+      - main
       - work/kernel-execution-backend
   workflow_dispatch:
 
