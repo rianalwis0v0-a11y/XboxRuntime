@@ -151,6 +151,7 @@ void CloseUnlocked() {
     g_volume.open = false;
     g_volume.imageSize = g_volume.partition = 0;
     g_volume.rootSector = g_volume.rootSize = 0;
+    g_volume.directoryBytesParsed = 0;
 }
 }
 
