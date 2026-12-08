@@ -60,28 +60,26 @@ namespace XboxRuntime
 
         systemDirectory.assign(systemPath, length);
 
-        wchar_t windowsPath[32768]{};
-
-        length = GetWindowsDirectoryW(
-            windowsPath,
-            static_cast<UINT>(_countof(windowsPath))
-        );
-
-        if (!length || length >= _countof(windowsPath))
+        // Resolve this DLL's own directory rather than assuming that
+        // binaries were copied into Windows\\System32. This allows the
+        // same package to run from a WinPE USB volume.
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&FindDirectories), &self))
             return false;
-
-        std::wstring windowsDirectory(windowsPath, length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        wchar_t modulePath[32768]{};
+        length = GetModuleFileNameW(
+            self, modulePath, static_cast<DWORD>(_countof(modulePath))
+        );
+        if (!length || length >= _countof(modulePath))
+            return false;
+        std::wstring moduleFile(modulePath, length);
+        size_t separator = moduleFile.find_last_of(L"\\\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        runtimeDirectory =
-            windowsDirectory.substr(0, separator) +
-            L"\\XboxRuntime";
-
+        runtimeDirectory = moduleFile.substr(0, separator);
         return true;
     }
 
