@@ -312,7 +312,7 @@ namespace XboxRuntime
             std::wstring device = L"\\\\.\\";
             device.push_back(letter);
             device += L":";
-            if (device == activeDiscDevice) return false;
+            if (device == activeDiscDevice) continue;
 
             XDVDFS_VOLUME_INFO volume{};
             if (openImage(device.c_str(), &volume) != 0) continue;
