@@ -2930,6 +2930,13 @@ typedef struct NV2A_TRANSLATED_DRAW_PACKET {
     uint32_t vertex_shader_mode;
     uint32_t vertex_shader_input_mask;
     uint32_t vertex_shader_hash;
+    /* Snapshot all 16 dwords in each 0x40-byte NV097 texture-stage block.
+     * The first backend still uses the legacy texture decoder, so it verifies
+     * this snapshot before consulting the live register file. */
+    uint32_t texture_registers[4][16];
+    /* Snapshot the programmable vertex constant file so a packet cannot be
+     * submitted with constants from a later guest draw. */
+    float vertex_shader_constants[192][4];
     const void* vertex_data;
 } NV2A_TRANSLATED_DRAW_PACKET;
 
@@ -2977,6 +2984,12 @@ static int nv2a_build_translated_draw_packet(
     packet->source_vertex_count = source_vertex_count;
     packet->vertex_stride = stride;
     packet->vertex_data = vertex_data;
+    for (uint32_t stage = 0; stage < 4u; ++stage) {
+        const uint32_t base = 0x1B00u + stage * 0x40u;
+        memcpy(packet->texture_registers[stage],
+            &g_gpu->pgraph.regs[base / 4u],
+            sizeof(packet->texture_registers[stage]));
+    }
     if (fvf & D3DFVF_XYZ) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_POSITION;
     if (fvf & D3DFVF_NORMAL) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_NORMAL;
     if (fvf & D3DFVF_DIFFUSE) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_DIFFUSE;
@@ -3009,10 +3022,11 @@ static int nv2a_build_translated_draw_packet(
                 return 0;
         }
         packet->vertex_shader_input_mask = metadata.input_mask;
+        memcpy(packet->vertex_shader_constants, g_nv2a_vsh_constants,
+            sizeof(packet->vertex_shader_constants));
     }
     for (uint32_t stage = 0; stage < 4u; ++stage) {
-        const uint32_t base = 0x1B00u + stage * 0x40u;
-        if (g_gpu->pgraph.regs[(base + 0x0Cu) / 4u] & (1u << 30))
+        if (packet->texture_registers[stage][0x0Cu / 4u] & (1u << 30))
             packet->texture_stage_mask |= 1u << stage;
     }
     return 1;
@@ -3036,6 +3050,12 @@ static int nv2a_submit_d3d8_draw_packet(
     const void* draw_data = packet->vertex_data;
     uint32_t draw_stride = packet->vertex_stride;
     if (packet->vertex_shader_mode == 2u) {
+        /* Reject a packet if guest shader state changed after packet creation.
+         * Constants are compared before flushing so no later draw can leak
+         * its register file into this submission. */
+        if (memcmp(packet->vertex_shader_constants, g_nv2a_vsh_constants,
+                sizeof(packet->vertex_shader_constants)) != 0)
+            return 12;
         nv2a_flush_vertex_constants();
         if (!nv2a_prepare_gpu_vertex_shader(d))
             return 9;
@@ -3053,6 +3073,15 @@ static int nv2a_submit_d3d8_draw_packet(
         draw_data = packed;
     } else if (FAILED(d->lpVtbl->SetVertexShader(d, fvf))) {
         return 6;
+    }
+    /* The legacy decoder consumes the live register file. Verify every
+     * stage register against the packet snapshot before allowing that access. */
+    for (uint32_t stage = 0; stage < 4u; ++stage) {
+        const uint32_t base = 0x1B00u + stage * 0x40u;
+        if (memcmp(packet->texture_registers[stage],
+                &g_gpu->pgraph.regs[base / 4u],
+                sizeof(packet->texture_registers[stage])) != 0)
+            return 13;
     }
     if (bind_nv2a_textures(channel, subchannel, d,
             packet->texture_stage_mask) != 0)
