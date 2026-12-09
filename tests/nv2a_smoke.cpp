@@ -216,11 +216,11 @@ int main() {
             FreeLibrary(module); return 1;
         }
 
-        /* ADD consumes both A and B; input register index is shared in word 1. */
+        /* ADD consumes A and C; C's input mux uses the shared input index in word 1. */
         std::memset(words, 0, sizeof(words));
         words[1] = (3u << 21) | (5u << 9);
-        words[2] = (2u << 26) | (2u << 11);
-        words[3] = 1u;
+        words[2] = (2u << 26);
+        words[3] = (2u << 28) | 1u;
         if (validateVertexProgram(words, 1, &info) != 0 ||
             !(info.input_mask & (1u << 5))) {
             std::cerr << "FAIL: NV2A ADD source-B/input decoding\\n";
