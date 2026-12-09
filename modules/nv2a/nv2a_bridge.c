@@ -2930,6 +2930,8 @@ typedef struct NV2A_TRANSLATED_DRAW_PACKET {
     uint32_t vertex_shader_mode;
     uint32_t vertex_shader_input_mask;
     uint32_t vertex_shader_hash;
+    uint32_t vertex_shader_instruction_count;
+    uint32_t vertex_shader_program[136][4];
     /* Snapshot all 16 dwords in each 0x40-byte NV097 texture-stage block.
      * The first backend still uses the legacy texture decoder, so it verifies
      * this snapshot before consulting the live register file. */
@@ -3021,7 +3023,13 @@ static int nv2a_build_translated_draw_packet(
                 (metadata.input_mask & required_array_mask))
                 return 0;
         }
+        if (!instruction_count || instruction_count > 136u)
+            return 0;
         packet->vertex_shader_input_mask = metadata.input_mask;
+        packet->vertex_shader_instruction_count = instruction_count;
+        memcpy(packet->vertex_shader_program,
+            &g_nv2a_vsh_program[g_nv2a_vsh_start_slot][0],
+            (size_t)instruction_count * 4u * sizeof(uint32_t));
         memcpy(packet->vertex_shader_constants, g_nv2a_vsh_constants,
             sizeof(packet->vertex_shader_constants));
     }
@@ -3062,7 +3070,13 @@ static int nv2a_submit_d3d8_draw_packet(
         /* The backend must compile/bind exactly the shader and input layout
          * captured by the neutral packet, never silently use newer globals. */
         if (packet->vertex_shader_hash != g_nv2a_vsh_program_hash ||
-            packet->vertex_shader_input_mask != g_nv2a_vsh_input_mask)
+            packet->vertex_shader_input_mask != g_nv2a_vsh_input_mask ||
+            packet->vertex_shader_instruction_count !=
+                g_nv2a_vsh_cached_instruction_count ||
+            memcmp(packet->vertex_shader_program,
+                g_nv2a_vsh_cached_program,
+                (size_t)packet->vertex_shader_instruction_count *
+                    4u * sizeof(uint32_t)) != 0)
             return 12;
         const uint8_t* packed = NULL;
         if (!nv2a_pack_gpu_vertex_stream(
