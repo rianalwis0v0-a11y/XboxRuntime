@@ -64,6 +64,11 @@ if(BUILD_TESTING)
     set_target_properties(nv2a_smoke PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out"
     )
+    foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        set_target_properties(nv2a_smoke PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/out"
+        )
+    endforeach()
     add_dependencies(nv2a_smoke nv2a)
     add_test(NAME nv2a_smoke COMMAND nv2a_smoke)
     set_tests_properties(nv2a_smoke PROPERTIES
