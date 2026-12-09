@@ -140,8 +140,19 @@ int main() {
     emit8(0x83); emit8(0x7C); emit8(0x24); emit8(0x08); emit8(0x01); // cmp [esp+8],1
     const std::size_t toDetach = branch();
     emit8(0x8B); emit8(0x0D); emit32(tlsIndexVa);                 // mov ecx,[tlsIndex]
+    // TEB.TlsSlots has 64 entries. Larger TlsAlloc indices live in
+    // TEB.TlsExpansionSlots, so handle both forms rather than indexing past
+    // the fixed array (common when the host CRT has already allocated TLS).
+    emit8(0x83); emit8(0xF9); emit8(0x40);                         // cmp ecx,64
+    emit8(0x72); const std::size_t toFixedSlots = used; emit8(0);  // jb fixed slots
+    emit8(0x64); emit8(0xA1); emit32(0xF94u);                     // mov eax,fs:[TlsExpansionSlots]
+    emit8(0x83); emit8(0xE9); emit8(0x40);                         // sub ecx,64
+    emit8(0x8B); emit8(0x04); emit8(0x88);                         // mov eax,[eax+ecx*4]
+    emit8(0xEB); const std::size_t skipFixedSlots = used; emit8(0);
+    const std::size_t fixedSlots = used;
     emit8(0x64); emit8(0x8B); emit8(0x04); emit8(0x8D);
     emit32(0xE10u);                                                // mov eax,fs:[TlsSlots+ecx*4]
+    const std::size_t tlsLoaded = used;
     emit8(0x89); emit8(0x0D); emit32(guestBase + tlsIndexMarkerOffset); // save allocated TLS index
     emit8(0x81); emit8(0x38); emit32(templateValue);              // cmp [eax],template
     const std::size_t badTemplate = branch();
@@ -159,6 +170,8 @@ int main() {
     const std::size_t returnOffset = used;
     emit8(0xC2); emit8(0x0C); emit8(0x00);                       // ret 12
     if (!patchBranch(toDetach, detach) ||
+        !patchBranch(toFixedSlots, fixedSlots) ||
+        !patchBranch(skipFixedSlots, tlsLoaded) ||
         !patchBranch(badTemplate, failure) ||
         !patchBranch(badZeroFill, failure) ||
         !patchBranch(skipFailure, attach) ||
