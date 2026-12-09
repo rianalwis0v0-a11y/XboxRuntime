@@ -79,6 +79,9 @@ static NV2A_TEXTURE_CACHE g_texture_cache[32][8][4];
 static void mark_all_textures_dirty(void);
 static void mark_context_textures_dirty(uint32_t channel, uint32_t subchannel);
 static void release_texture_cache(void);
+static int nv2a_get_texture_info_from_registers(uint32_t channel,
+    uint32_t subchannel, const uint32_t registers[16],
+    XboxNV2A_TEXTURE_INFO* output);
 
 static int dma_can_read(const XboxNV2A_DMA_INFO* dma)
 {
@@ -1618,10 +1621,11 @@ static int nv2a_get_texture_info_from_registers(uint32_t channel,
 int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
     uint32_t stage, XboxNV2A_TEXTURE_INFO* output)
 {
-    if (stage > 3u) {
-        if (output) memset(output, 0, sizeof(*output));
-        return output ? 2 : 1;
-    }
+    if (!output) return 1;
+    memset(output, 0, sizeof(*output));
+    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u ||
+        stage > 3u)
+        return 2;
     const uint32_t base = 0x1B00u + stage * 0x40u;
     return nv2a_get_texture_info_from_registers(channel, subchannel,
         &g_gpu->pgraph.regs[base / 4u], output);
