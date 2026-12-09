@@ -1417,12 +1417,14 @@ static void release_texture_cache(void)
     }
 }
 static int bind_nv2a_textures(uint32_t channel,uint32_t subchannel,
-                              IDirect3DDevice8* device,uint32_t stage_mask)
+                              IDirect3DDevice8* device,uint32_t stage_mask,
+                              const uint32_t texture_registers[4][16])
 {
-    if(!device||!device->lpVtbl||!device->lpVtbl->SetTexture||!device->lpVtbl->CreateTexture)return 1;
+    if(!device||!device->lpVtbl||!device->lpVtbl->SetTexture||!device->lpVtbl->CreateTexture||
+       !texture_registers)return 1;
     for(uint32_t stage=0;stage<4u;++stage){
-        const uint32_t base=0x1B00u+stage*0x40u;
-        const uint32_t control0=g_gpu->pgraph.regs[(base+0x0Cu)/4u];
+        const uint32_t* registers=texture_registers[stage];
+        const uint32_t control0=registers[0x0Cu/4u];
         NV2A_TEXTURE_CACHE* e=&g_texture_cache[channel][subchannel][stage];
         const int packet_enabled = (stage_mask & (1u << stage)) != 0;
         const int state_enabled = (control0 & (1u << 30)) != 0;
@@ -1434,14 +1436,15 @@ static int bind_nv2a_textures(uint32_t channel,uint32_t subchannel,
             continue;
         }
         XboxNV2A_TEXTURE_INFO info;
-        if(XboxNV2A_GetTextureInfo(channel,subchannel,stage,&info)!=0)return 3;
+        if(nv2a_get_texture_info_from_registers(channel,subchannel,
+                registers,&info)!=0)return 3;
         if(!info.level_count||info.level_count>16u)return 4;
         const uint32_t slot=(info.context_method-0x0180u)/4u;
         const XboxNV2A_DMA_INFO* dma=&g_dma_contexts[channel][subchannel][slot];
-        const uint32_t control1=g_gpu->pgraph.regs[(base+0x10u)/4u];
-        const uint32_t image_rect=g_gpu->pgraph.regs[(base+0x1Cu)/4u];
+        const uint32_t control1=registers[0x10u/4u];
+        const uint32_t image_rect=registers[0x1Cu/4u];
         const uint32_t color=(info.format>>8)&0xFFu;
-        const uint32_t palette=(color==0x0Bu)?g_gpu->pgraph.regs[(base+0x20u)/4u]:0u;
+        const uint32_t palette=(color==0x0Bu)?registers[0x20u/4u]:0u;
         const uint32_t palette_slot=palette&1u;
         const XboxNV2A_DMA_INFO* palette_dma=&g_dma_contexts[channel][subchannel][palette_slot];
         const int changed=e->dirty||!e->texture||e->owner_device!=device||e->format!=info.format||
@@ -1537,20 +1540,20 @@ static int nv2a_texture_format_is_linear(uint32_t color)
     }
 }
 
-int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
-    uint32_t stage, XboxNV2A_TEXTURE_INFO* output)
+static int nv2a_get_texture_info_from_registers(uint32_t channel,
+    uint32_t subchannel, const uint32_t registers[16],
+    XboxNV2A_TEXTURE_INFO* output)
 {
     if (!output) return 1;
     memset(output, 0, sizeof(*output));
-    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u || stage > 3u)
+    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u || !registers)
         return 2;
 
-    const uint32_t base = 0x1B00u + stage * 0x40u;
-    const uint32_t offset = g_gpu->pgraph.regs[(base + 0x00u) / 4u];
-    const uint32_t format = g_gpu->pgraph.regs[(base + 0x04u) / 4u];
-    const uint32_t control0 = g_gpu->pgraph.regs[(base + 0x0Cu) / 4u];
-    const uint32_t control1 = g_gpu->pgraph.regs[(base + 0x10u) / 4u];
-    const uint32_t image_rect = g_gpu->pgraph.regs[(base + 0x1Cu) / 4u];
+    const uint32_t offset = registers[0x00u / 4u];
+    const uint32_t format = registers[0x04u / 4u];
+    const uint32_t control0 = registers[0x0Cu / 4u];
+    const uint32_t control1 = registers[0x10u / 4u];
+    const uint32_t image_rect = registers[0x1Cu / 4u];
     const uint32_t color = (format >> 8) & 0xFFu;
     /* Cubemaps and texture-border layouts need separate layer/edge handling. */
     if (format & 0x0000000Cu) return 6;
@@ -1610,6 +1613,18 @@ int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
     output->enabled = (control0 & (1u << 30)) != 0u;
     output->linear = (uint32_t)linear;
     return 0;
+}
+
+int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
+    uint32_t stage, XboxNV2A_TEXTURE_INFO* output)
+{
+    if (stage > 3u) {
+        if (output) memset(output, 0, sizeof(*output));
+        return output ? 2 : 1;
+    }
+    const uint32_t base = 0x1B00u + stage * 0x40u;
+    return nv2a_get_texture_info_from_registers(channel, subchannel,
+        &g_gpu->pgraph.regs[base / 4u], output);
 }
 
 
@@ -3098,7 +3113,7 @@ static int nv2a_submit_d3d8_draw_packet(
             return 13;
     }
     if (bind_nv2a_textures(channel, subchannel, d,
-            packet->texture_stage_mask) != 0)
+            packet->texture_stage_mask, packet->texture_registers) != 0)
         return 8;
     if (FAILED(d->lpVtbl->DrawPrimitiveUP(d, primitive_type,
             packet->primitive_count, draw_data, draw_stride)))
