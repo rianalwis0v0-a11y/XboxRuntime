@@ -229,8 +229,13 @@ DWORD WINAPI GpuServiceWorker(void* parameter) {
         providerStarted ? GetProcAddress(provider, "XboxNV2A_GetStats") : nullptr);
     const auto getSurfaceInfo = reinterpret_cast<GpuGetSurfaceInfoFn>(
         providerStarted ? GetProcAddress(provider, "XboxNV2A_GetSurfaceInfo") : nullptr);
-    const bool providerReady = providerStarted && rendererReady && readRegister && writeRegister &&
+    const bool providerReady = providerStarted && readRegister && writeRegister &&
         submitMethod && flush && readVram && writeVram && readRamin && writeRamin;
+    // Keep the NV2A MMIO/DMA model alive even when D3D device creation fails.
+    // The provider owns guest-visible register and memory state independently
+    // of the optional host renderer; rendering can recover when a device is
+    // available, but a renderer failure must not turn every GPU MMIO access
+    // into an unhandled guest access violation.
     if (providerStarted && !providerReady) {
         Log(L"NV2A provider is missing one or more required C ABI exports.");
         if (providerStop) providerStop();
