@@ -79,6 +79,9 @@ static NV2A_TEXTURE_CACHE g_texture_cache[32][8][4];
 static void mark_all_textures_dirty(void);
 static void mark_context_textures_dirty(uint32_t channel, uint32_t subchannel);
 static void release_texture_cache(void);
+static int nv2a_get_texture_info_from_registers(uint32_t channel,
+    uint32_t subchannel, const uint32_t registers[16],
+    XboxNV2A_TEXTURE_INFO* output);
 
 static int dma_can_read(const XboxNV2A_DMA_INFO* dma)
 {
@@ -1417,12 +1420,14 @@ static void release_texture_cache(void)
     }
 }
 static int bind_nv2a_textures(uint32_t channel,uint32_t subchannel,
-                              IDirect3DDevice8* device,uint32_t stage_mask)
+                              IDirect3DDevice8* device,uint32_t stage_mask,
+                              const uint32_t texture_registers[4][16])
 {
-    if(!device||!device->lpVtbl||!device->lpVtbl->SetTexture||!device->lpVtbl->CreateTexture)return 1;
+    if(!device||!device->lpVtbl||!device->lpVtbl->SetTexture||!device->lpVtbl->CreateTexture||
+       !texture_registers)return 1;
     for(uint32_t stage=0;stage<4u;++stage){
-        const uint32_t base=0x1B00u+stage*0x40u;
-        const uint32_t control0=g_gpu->pgraph.regs[(base+0x0Cu)/4u];
+        const uint32_t* registers=texture_registers[stage];
+        const uint32_t control0=registers[0x0Cu/4u];
         NV2A_TEXTURE_CACHE* e=&g_texture_cache[channel][subchannel][stage];
         const int packet_enabled = (stage_mask & (1u << stage)) != 0;
         const int state_enabled = (control0 & (1u << 30)) != 0;
@@ -1434,14 +1439,15 @@ static int bind_nv2a_textures(uint32_t channel,uint32_t subchannel,
             continue;
         }
         XboxNV2A_TEXTURE_INFO info;
-        if(XboxNV2A_GetTextureInfo(channel,subchannel,stage,&info)!=0)return 3;
+        if(nv2a_get_texture_info_from_registers(channel,subchannel,
+                registers,&info)!=0)return 3;
         if(!info.level_count||info.level_count>16u)return 4;
         const uint32_t slot=(info.context_method-0x0180u)/4u;
         const XboxNV2A_DMA_INFO* dma=&g_dma_contexts[channel][subchannel][slot];
-        const uint32_t control1=g_gpu->pgraph.regs[(base+0x10u)/4u];
-        const uint32_t image_rect=g_gpu->pgraph.regs[(base+0x1Cu)/4u];
+        const uint32_t control1=registers[0x10u/4u];
+        const uint32_t image_rect=registers[0x1Cu/4u];
         const uint32_t color=(info.format>>8)&0xFFu;
-        const uint32_t palette=(color==0x0Bu)?g_gpu->pgraph.regs[(base+0x20u)/4u]:0u;
+        const uint32_t palette=(color==0x0Bu)?registers[0x20u/4u]:0u;
         const uint32_t palette_slot=palette&1u;
         const XboxNV2A_DMA_INFO* palette_dma=&g_dma_contexts[channel][subchannel][palette_slot];
         const int changed=e->dirty||!e->texture||e->owner_device!=device||e->format!=info.format||
@@ -1537,20 +1543,20 @@ static int nv2a_texture_format_is_linear(uint32_t color)
     }
 }
 
-int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
-    uint32_t stage, XboxNV2A_TEXTURE_INFO* output)
+static int nv2a_get_texture_info_from_registers(uint32_t channel,
+    uint32_t subchannel, const uint32_t registers[16],
+    XboxNV2A_TEXTURE_INFO* output)
 {
     if (!output) return 1;
     memset(output, 0, sizeof(*output));
-    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u || stage > 3u)
+    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u || !registers)
         return 2;
 
-    const uint32_t base = 0x1B00u + stage * 0x40u;
-    const uint32_t offset = g_gpu->pgraph.regs[(base + 0x00u) / 4u];
-    const uint32_t format = g_gpu->pgraph.regs[(base + 0x04u) / 4u];
-    const uint32_t control0 = g_gpu->pgraph.regs[(base + 0x0Cu) / 4u];
-    const uint32_t control1 = g_gpu->pgraph.regs[(base + 0x10u) / 4u];
-    const uint32_t image_rect = g_gpu->pgraph.regs[(base + 0x1Cu) / 4u];
+    const uint32_t offset = registers[0x00u / 4u];
+    const uint32_t format = registers[0x04u / 4u];
+    const uint32_t control0 = registers[0x0Cu / 4u];
+    const uint32_t control1 = registers[0x10u / 4u];
+    const uint32_t image_rect = registers[0x1Cu / 4u];
     const uint32_t color = (format >> 8) & 0xFFu;
     /* Cubemaps and texture-border layouts need separate layer/edge handling. */
     if (format & 0x0000000Cu) return 6;
@@ -1610,6 +1616,19 @@ int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
     output->enabled = (control0 & (1u << 30)) != 0u;
     output->linear = (uint32_t)linear;
     return 0;
+}
+
+int __cdecl XboxNV2A_GetTextureInfo(uint32_t channel, uint32_t subchannel,
+    uint32_t stage, XboxNV2A_TEXTURE_INFO* output)
+{
+    if (!output) return 1;
+    memset(output, 0, sizeof(*output));
+    if (!g_started || !g_gpu || channel > 31u || subchannel > 7u ||
+        stage > 3u)
+        return 2;
+    const uint32_t base = 0x1B00u + stage * 0x40u;
+    return nv2a_get_texture_info_from_registers(channel, subchannel,
+        &g_gpu->pgraph.regs[base / 4u], output);
 }
 
 
@@ -2930,6 +2949,15 @@ typedef struct NV2A_TRANSLATED_DRAW_PACKET {
     uint32_t vertex_shader_mode;
     uint32_t vertex_shader_input_mask;
     uint32_t vertex_shader_hash;
+    uint32_t vertex_shader_instruction_count;
+    uint32_t vertex_shader_program[136][4];
+    /* Snapshot all 16 dwords in each 0x40-byte NV097 texture-stage block.
+     * The first backend still uses the legacy texture decoder, so it verifies
+     * this snapshot before consulting the live register file. */
+    uint32_t texture_registers[4][16];
+    /* Snapshot the programmable vertex constant file so a packet cannot be
+     * submitted with constants from a later guest draw. */
+    float vertex_shader_constants[192][4];
     const void* vertex_data;
 } NV2A_TRANSLATED_DRAW_PACKET;
 
@@ -2977,6 +3005,12 @@ static int nv2a_build_translated_draw_packet(
     packet->source_vertex_count = source_vertex_count;
     packet->vertex_stride = stride;
     packet->vertex_data = vertex_data;
+    for (uint32_t stage = 0; stage < 4u; ++stage) {
+        const uint32_t base = 0x1B00u + stage * 0x40u;
+        memcpy(packet->texture_registers[stage],
+            &g_gpu->pgraph.regs[base / 4u],
+            sizeof(packet->texture_registers[stage]));
+    }
     if (fvf & D3DFVF_XYZ) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_POSITION;
     if (fvf & D3DFVF_NORMAL) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_NORMAL;
     if (fvf & D3DFVF_DIFFUSE) packet->vertex_attribute_mask |= NV2A_VERTEX_ATTR_DIFFUSE;
@@ -3008,11 +3042,18 @@ static int nv2a_build_translated_draw_packet(
                 (metadata.input_mask & required_array_mask))
                 return 0;
         }
+        if (!instruction_count || instruction_count > 136u)
+            return 0;
         packet->vertex_shader_input_mask = metadata.input_mask;
+        packet->vertex_shader_instruction_count = instruction_count;
+        memcpy(packet->vertex_shader_program,
+            &g_nv2a_vsh_program[g_nv2a_vsh_start_slot][0],
+            (size_t)instruction_count * 4u * sizeof(uint32_t));
+        memcpy(packet->vertex_shader_constants, g_nv2a_vsh_constants,
+            sizeof(packet->vertex_shader_constants));
     }
     for (uint32_t stage = 0; stage < 4u; ++stage) {
-        const uint32_t base = 0x1B00u + stage * 0x40u;
-        if (g_gpu->pgraph.regs[(base + 0x0Cu) / 4u] & (1u << 30))
+        if (packet->texture_registers[stage][0x0Cu / 4u] & (1u << 30))
             packet->texture_stage_mask |= 1u << stage;
     }
     return 1;
@@ -3036,13 +3077,25 @@ static int nv2a_submit_d3d8_draw_packet(
     const void* draw_data = packet->vertex_data;
     uint32_t draw_stride = packet->vertex_stride;
     if (packet->vertex_shader_mode == 2u) {
+        /* Reject a packet if guest shader state changed after packet creation.
+         * Constants are compared before flushing so no later draw can leak
+         * its register file into this submission. */
+        if (memcmp(packet->vertex_shader_constants, g_nv2a_vsh_constants,
+                sizeof(packet->vertex_shader_constants)) != 0)
+            return 12;
         nv2a_flush_vertex_constants();
         if (!nv2a_prepare_gpu_vertex_shader(d))
             return 9;
         /* The backend must compile/bind exactly the shader and input layout
          * captured by the neutral packet, never silently use newer globals. */
         if (packet->vertex_shader_hash != g_nv2a_vsh_program_hash ||
-            packet->vertex_shader_input_mask != g_nv2a_vsh_input_mask)
+            packet->vertex_shader_input_mask != g_nv2a_vsh_input_mask ||
+            packet->vertex_shader_instruction_count !=
+                g_nv2a_vsh_cached_instruction_count ||
+            memcmp(packet->vertex_shader_program,
+                g_nv2a_vsh_cached_program,
+                (size_t)packet->vertex_shader_instruction_count *
+                    4u * sizeof(uint32_t)) != 0)
             return 12;
         const uint8_t* packed = NULL;
         if (!nv2a_pack_gpu_vertex_stream(
@@ -3054,8 +3107,17 @@ static int nv2a_submit_d3d8_draw_packet(
     } else if (FAILED(d->lpVtbl->SetVertexShader(d, fvf))) {
         return 6;
     }
+    /* The legacy decoder consumes the live register file. Verify every
+     * stage register against the packet snapshot before allowing that access. */
+    for (uint32_t stage = 0; stage < 4u; ++stage) {
+        const uint32_t base = 0x1B00u + stage * 0x40u;
+        if (memcmp(packet->texture_registers[stage],
+                &g_gpu->pgraph.regs[base / 4u],
+                sizeof(packet->texture_registers[stage])) != 0)
+            return 13;
+    }
     if (bind_nv2a_textures(channel, subchannel, d,
-            packet->texture_stage_mask) != 0)
+            packet->texture_stage_mask, packet->texture_registers) != 0)
         return 8;
     if (FAILED(d->lpVtbl->DrawPrimitiveUP(d, primitive_type,
             packet->primitive_count, draw_data, draw_stride)))

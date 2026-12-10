@@ -170,3 +170,15 @@ Regression coverage now exercises PCI-backed vertex-array reads, linear textures
 The runtime's programmable vertex-stream staging path supports shader inputs v0-v8, v9-v12, and generic float4 inputs v13-v15. PGRAPH vertex-array slots 1, 5, and 6 supply four-component weights, scalar fog, and scalar point size; slots 7 and 8 supply backface diffuse/specular colors; slots 13-15 supply generic float4 arrays. Optional arrays are marked valid only when their format and complete memory span are supported. If a shader consumes an unavailable optional input, packet validation rejects the draw. PGRAPH slots 7-10 provide TEX0-TEX3 and are packed into shader inputs v9-v12; these are separate index spaces. The pinned D3D11 input-layout generator maps v7/v8 to backface colors and v9-v12 to texture coordinates, while generic v13-v15 use the default float4 layout. A live D3D11 draw using generic inputs still needs an end-to-end shader/input-layout test. Non-2D texture coordinates remain incomplete.
 
 The packer is exposed through a deterministic staging helper and regression-tested byte-for-byte for weights, fog, point size, backface colors, TEX0-TEX3, and generic v13-v15 inputs. HLSL smoke tests independently verify v1/v5/v6 and v9-v12 decode plus ARL/relative-constant addressing. Shader handles are reused only after both hash and exact microcode-byte comparison; draw packets snapshot shader identity/input mask and active texture-stage mask before the D3D11-backed adapter submits them.
+
+## Draw-packet guest-state snapshot validation
+
+The internal translated draw packet now captures all four complete 0x40-byte
+NV097 texture-stage register blocks and, for programmable vertex draws, the
+full 192-register vertex constant file. Before the first D3D8/D3D11 compatibility
+backend consults the legacy live-state texture decoder, it compares the live
+stage blocks with the packet snapshot and rejects a stale packet. Programmable
+vertex submission similarly rejects a packet if the guest constant file has
+changed since packet construction. This is a fail-closed consistency boundary;
+it does not yet make texture decoding or shader binding independent of the
+legacy NV2A global state, nor does it provide a second graphics backend.
