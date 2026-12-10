@@ -284,13 +284,18 @@ namespace XboxBoot
         case WM_CREATE:
             if (!PlayStartupAnimation(window))
             {
+                // Startup media is optional; missing assets must not prevent
+                // the host runtime from launching.
                 OutputDebugStringW(
-                    L"[XboxBoot] Could not open startup.avi.\n"
+                    L"[XboxBoot] Startup animation unavailable; continuing without it.\n"
                 );
-                return -1;
+                g_startupFinished = true;
+                PostMessageW(window, WM_START_RUNTIME, 0, 0);
             }
-
-            PlayStartupSound();
+            else
+            {
+                PlayStartupSound();
+            }
             return 0;
 
         case WM_COMMAND:
