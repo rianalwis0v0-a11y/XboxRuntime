@@ -1,0 +1,70 @@
+name: Windows runtime package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "CMakeLists.txt"
+      - "boot/**"
+      - "main/**"
+      - "modules/**"
+      - "guest32/**"
+      - "cmake/**"
+      - "third_party/**"
+      - ".github/workflows/runtime-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure x64 host runtime
+        run: cmake -S . -B build-host -A x64
+
+      - name: Build host modules, loader, and launcher
+        run: cmake --build build-host --config Release --parallel 2
+
+      - name: Configure x86 guest runtime
+        run: cmake -S guest32 -B build-guest32 -A Win32
+
+      - name: Build guest and networking tests
+        run: cmake --build build-guest32 --config Release --target xbe_guest32 network_smoke guest_api_registry_smoke --parallel 2
+
+      - name: Verify guest networking contracts
+        run: ctest --test-dir build-guest32 -C Release --output-on-failure -R "^(network_smoke|guest_api_registry_smoke)$"
+
+      - name: Assemble relocatable runtime package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item "build-host/out/*" package -Force
+          Copy-Item "build-guest32/out/xbe_guest32.exe" package -Force
+          @'
+          XboxRuntime Windows x64 package
+
+          Run boot.exe from this folder.
+
+          Place a legally obtained dashboard.xbe beside boot.exe, or set
+          XBOX_RUNTIME_XBE to the full path of another XBE before launching
+          boot.exe. The XBE is executed by xbe_guest32.exe through the host
+          kernel backend; it is not a native Windows executable.
+
+          All DLLs and xbe_guest32.exe must remain beside boot.exe.
+          This package is experimental and does not certify retail-title,
+          online multiplayer, or full NV2A rendering compatibility.
+          '@ | Set-Content -Encoding UTF8 package/README-RUNTIME.txt
+          Compress-Archive -Path package/* -DestinationPath XboxRuntime-Windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XboxRuntime-Windows-x64
+          path: XboxRuntime-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

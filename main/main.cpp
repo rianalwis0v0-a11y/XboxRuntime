@@ -53,46 +53,26 @@ namespace XboxRuntime
 
     static bool FindDirectories()
     {
-        wchar_t systemPath[32768]{};
-
-        UINT length = GetSystemDirectoryW(
-            systemPath,
-            static_cast<UINT>(_countof(systemPath))
-        );
-
-        if (!length || length >= _countof(systemPath))
+        // Keep the host DLLs and guest process beside main.dll. The runtime
+        // is relocatable and never installs its modules into Windows\System32.
+        wchar_t modulePath[32768]{};
+        const DWORD length = GetModuleFileNameW(
+            g_module, modulePath, static_cast<DWORD>(_countof(modulePath)));
+        if (!length || length >= _countof(modulePath))
             return false;
 
-        systemDirectory.assign(systemPath, length);
-
-        wchar_t windowsPath[32768]{};
-
-        length = GetWindowsDirectoryW(
-            windowsPath,
-            static_cast<UINT>(_countof(windowsPath))
-        );
-
-        if (!length || length >= _countof(windowsPath))
-            return false;
-
-        std::wstring windowsDirectory(windowsPath, length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        runtimeDirectory.assign(modulePath, length);
+        const size_t separator = runtimeDirectory.find_last_of(L"\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        runtimeDirectory =
-            windowsDirectory.substr(0, separator) +
-            L"\\XboxRuntime";
-
+        runtimeDirectory.resize(separator);
+        systemDirectory = runtimeDirectory;
         return true;
     }
 
     static std::wstring ModulePath(const wchar_t* name)
     {
-        return systemDirectory + L"\\" + name;
+        return runtimeDirectory + L"\\" + name;
     }
 
     static bool LoadModule(Module& module)
@@ -240,8 +220,19 @@ namespace XboxRuntime
             return false;
         }
 
-        std::wstring dashboard =
-            runtimeDirectory + L"\\dashboard.xbe";
+        wchar_t configuredTitle[32768]{};
+        const DWORD configuredLength = GetEnvironmentVariableW(
+            L"XBOX_RUNTIME_XBE", configuredTitle,
+            static_cast<DWORD>(_countof(configuredTitle)));
+        std::wstring dashboard;
+        if (configuredLength > 0 && configuredLength < _countof(configuredTitle)) {
+            dashboard.assign(configuredTitle, configuredLength);
+        } else if (configuredLength == 0) {
+            dashboard = runtimeDirectory + L"\\dashboard.xbe";
+        } else {
+            Log(L"XBOX_RUNTIME_XBE is too long; refusing to truncate the title path.");
+            return false;
+        }
 
         Module* kernel = nullptr;
         for (auto& module : modules)
@@ -331,9 +322,11 @@ extern "C" void __cdecl MainStop()
 }
 
 BOOL WINAPI DllMain(
-    HINSTANCE,
-    DWORD,
+    HINSTANCE instance,
+    DWORD reason,
     LPVOID)
 {
+    if (reason == DLL_PROCESS_ATTACH)
+        XboxRuntime::g_module = instance;
     return TRUE;
 }

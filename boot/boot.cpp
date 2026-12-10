@@ -57,40 +57,25 @@ namespace XboxBoot
 
     static bool GetRuntimeDirectoryPath()
     {
-        // XboxRuntime data directory is expected beside
-        // the Windows folder, e.g. X:\XboxRuntime.
+        // Keep the launcher, host DLLs, guest process and optional title XBE
+        // together so the complete runtime can be moved as one directory.
         std::vector<wchar_t> buffer(32768);
-
-        UINT length = GetWindowsDirectoryW(
-            buffer.data(),
-            static_cast<UINT>(buffer.size())
-        );
-
-        if (length == 0 || length >= buffer.size())
+        const DWORD length = GetModuleFileNameW(
+            nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (!length || length >= buffer.size())
             return false;
 
-        std::wstring windowsDirectory(buffer.data(), length);
-
-        size_t separator =
-            windowsDirectory.find_last_of(L"\\/");
-
+        g_runtimeDirectory.assign(buffer.data(), length);
+        const size_t separator = g_runtimeDirectory.find_last_of(L"\\/");
         if (separator == std::wstring::npos)
             return false;
-
-        std::wstring driveRoot =
-            windowsDirectory.substr(0, separator);
-
-        g_runtimeDirectory =
-            JoinPath(driveRoot, L"XboxRuntime");
-
+        g_runtimeDirectory.resize(separator);
+        g_systemDirectory = g_runtimeDirectory;
         return true;
     }
 
     bool InitializePaths(HINSTANCE)
     {
-        if (!GetSystemDirectoryPath())
-            return false;
-
         if (!GetRuntimeDirectoryPath())
             return false;
 
@@ -212,7 +197,7 @@ namespace XboxBoot
             return true;
 
         std::wstring mainPath =
-            JoinPath(g_systemDirectory, L"main.dll");
+            JoinPath(g_runtimeDirectory, L"main.dll");
 
         g_mainModule = LoadLibraryExW(
             mainPath.c_str(),
