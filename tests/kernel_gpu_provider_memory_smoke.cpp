@@ -124,7 +124,7 @@ int wmain() {
         dmaHandle, 0x80010000u | (dmaInstance >> 4)
     };
     const std::uint32_t dmaObject[3] = {
-        0x00010002u, 0x100u, pushbufferPhysical
+        0x00020002u, 0x100u, pushbufferPhysical
     };
     const std::uint32_t pushbuffer[2] = {
         (1u << 18) | (0x50u / 4u << 2), 0x12345678u
@@ -143,7 +143,7 @@ int wmain() {
     if (resolve_result != 0) {
         std::fprintf(stderr, "FAIL: resolve PCI DMA handle (result %d)\\n", resolve_result);
         ok = false;
-    } else if (dma.dma_target != 0x00010000u ||
+    } else if (dma.dma_target != 0x00020000u ||
                dma.base_address != pushbufferPhysical ||
                dma.mapped_length != 0x100u) {
         std::fprintf(stderr, "FAIL: resolved DMA fields target=%08x base=%08x length=%08x\\n",
@@ -164,7 +164,7 @@ int wmain() {
     // A DMA object's span must be rejected if its physical limit crosses
     // the end of the bound guest RAM section.
     const std::uint32_t invalidDmaObject[3] = {
-        0x00010002u, 0x2000u, guestRamBytes - 0x1000u
+        0x00020002u, 0x2000u, guestRamBytes - 0x1000u
     };
     CHECK_STAGE("write out-of-range DMA object",
         writeRamin(dmaInstance, invalidDmaObject, sizeof(invalidDmaObject)) == 0);

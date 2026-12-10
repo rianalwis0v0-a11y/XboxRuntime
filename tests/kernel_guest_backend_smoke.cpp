@@ -208,12 +208,17 @@ int main() {
         ++waited;
     }
     const std::uint32_t tlsIndex = readMarker(tlsIndexMarkerOffset);
-    if (tlsIndex == TLS_OUT_OF_INDEXES ||
-        readMarker(attachMarkerOffset) != 1u ||
-        readMarker(tlsCheckMarkerOffset) != 1u ||
-        readMarker(detachMarkerOffset) != 1u)
+    const std::uint32_t attachMarker = readMarker(attachMarkerOffset);
+    const std::uint32_t tlsCheckMarker = readMarker(tlsCheckMarkerOffset);
+    const std::uint32_t detachMarker = readMarker(detachMarkerOffset);
+    if (tlsIndex == TLS_OUT_OF_INDEXES || attachMarker != 1u ||
+        tlsCheckMarker != 1u || detachMarker != 1u) {
+        std::fprintf(stderr,
+            "TLS diagnostics: index=%08X attach=%08X check=%08X detach=%08X\\n",
+            tlsIndex, attachMarker, tlsCheckMarker, detachMarker);
         return Fail("TLS template/zero-fill or attach-detach callback validation failed",
                     5, &backend, image, stop);
+    }
 
     backend.stopGuest(backend.context);
     backend.releaseImage(image, backend.context);
