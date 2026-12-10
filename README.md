@@ -75,3 +75,38 @@ The GitHub Actions workflows are the authoritative record of CI status. Record f
 ## Licensing
 
 Check the license and provenance of every imported source file before copying or modifying it. Preserve third-party notices and attribution. The top-level license does not override third-party license obligations.
+
+
+## Windows runtime package
+
+The x64 host build now has a root CMake entry point:
+
+```powershell
+cmake -S . -B build-host -A x64
+cmake --build build-host --config Release
+```
+
+The NV2A provider and x64 kernel backend are built separately because the
+pinned `xboxrecomp` dependency defines a target with the same internal name
+as the host kernel module:
+
+```powershell
+cmake -S modules/nv2a -B build-nv2a -A x64
+cmake --build build-nv2a --config Release --target nv2a
+cmake -S modules/xbox_kernel -B build-kernel -A x64
+cmake --build build-kernel --config Release --target xbox_kernel
+```
+
+The guest process is a separate Win32 build:
+
+```powershell
+cmake -S guest32 -B build-guest32 -A Win32
+cmake --build build-guest32 --config Release --target xbe_guest32 network_smoke guest_api_registry_smoke
+ctest --test-dir build-guest32 -C Release --output-on-failure -R "^(network_smoke|guest_api_registry_smoke)$"
+```
+
+The Windows runtime workflow assembles the x64 host DLLs, `boot.exe`, and
+32-bit `xbe_guest32.exe` into one relocatable package. Put a legally obtained
+`dashboard.xbe` beside the launcher, or set `XBOX_RUNTIME_XBE` to a title XBE
+path before starting it. A successful package build is not proof of retail
+title compatibility, complete NV2A rendering, or Xbox online interoperability.
