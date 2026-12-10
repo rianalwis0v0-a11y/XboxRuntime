@@ -247,8 +247,11 @@ int main() {
             FreeLibrary(module); return 1;
         }
 
-        /* BFC0/BFC1 are valid outputs; slots 1 and 2 remain reserved. */
+        /* BFC0/BFC1 are valid outputs; slots 1 and 2 remain reserved.
+         * A MAC writer must be active when the output mux selects MAC. */
         std::memset(words, 0, sizeof(words));
+        words[1] = (1u << 21); /* MAC MOV from constant source A. */
+        words[2] = (3u << 26); /* Source A selects a constant register. */
         words[3] = (1u << 11) | (1u << 12) | (7u << 3) | 1u;
         if (validateVertexProgram(words, 1, &info) != 0 ||
             !(info.output_mask & (1u << 7))) {
