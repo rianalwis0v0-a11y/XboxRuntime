@@ -1,3 +1,4 @@
+cmake_minimum_required(VERSION 3.20)
 add_library(audio MODULE audio.cpp)
 target_include_directories(audio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(audio PRIVATE cxx_std_17)
