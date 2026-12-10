@@ -9,8 +9,6 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out")
 
-add_subdirectory(modules/nv2a)
-add_subdirectory(modules/xbox_kernel)
 add_subdirectory(modules/xbox_storage)
 add_subdirectory(modules/fatx)
 add_subdirectory(modules/xdvdfs)

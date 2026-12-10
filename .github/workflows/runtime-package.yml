@@ -25,11 +25,32 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure x64 host runtime
+      # Build NV2A and the kernel backend separately: the pinned xboxrecomp
+      # dependency defines its own target named xbox_kernel.
+      - name: Configure NV2A provider
+        run: cmake -S modules/nv2a -B build-nv2a -A x64
+
+      - name: Build NV2A provider
+        run: cmake --build build-nv2a --config Release --target nv2a --parallel 2
+
+      - name: Configure x64 kernel backend
+        run: cmake -S modules/xbox_kernel -B build-kernel -A x64
+
+      - name: Build x64 kernel backend
+        run: cmake --build build-kernel --config Release --target xbox_kernel --parallel 2
+
+      - name: Configure remaining x64 host runtime
         run: cmake -S . -B build-host -A x64
 
       - name: Build host modules, loader, and launcher
         run: cmake --build build-host --config Release --parallel 2
+
+      - name: Stage GPU and kernel modules
+        shell: pwsh
+        run: |
+          Copy-Item "build-nv2a/out/nv2a.dll" "build-host/out/nv2a.dll" -Force
+          Copy-Item "build-kernel/out/xbox_kernel.dll" "build-host/out/xbox_kernel.dll" -Force
+          Copy-Item "$env:windir/System32/vcruntime140.dll" "build-host/out/vcruntime140.dll" -Force
 
       - name: Configure x86 guest runtime
         run: cmake -S guest32 -B build-guest32 -A Win32
