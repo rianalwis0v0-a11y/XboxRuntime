@@ -10,6 +10,7 @@
 
 namespace XboxRuntime
 {
+    static HINSTANCE g_module = nullptr;
     using ModuleStart = int (__cdecl*)();
     using ModuleStop = void (__cdecl*)();
     using LoadXbe = int (__cdecl*)(const wchar_t*);
