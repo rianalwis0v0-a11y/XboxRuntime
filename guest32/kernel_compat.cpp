@@ -3385,6 +3385,14 @@ int GuestExceptionFilter(EXCEPTION_POINTERS* exception) {
 }
 }
 
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception) {
+    return GuestExceptionFilter(exception);
+}
+
+extern "C" void __cdecl XboxKernelSignalGuestExit() {
+    if (g_guestExitEvent) SetEvent(g_guestExitEvent);
+}
+
 void XboxKernelGetLastExceptionDiagnostic(std::uint32_t* code,
                                           std::uint32_t* instruction,
                                           std::uint32_t* accessType,
@@ -3524,6 +3532,8 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
             const DWORD wait = WaitForSingleObject(g_guestExitEvent, INFINITE);
             if (wait != WAIT_OBJECT_0)
                 result = GetLastError();
+            else if (g_lastGuestExceptionCode != ERROR_SUCCESS)
+                result = g_lastGuestExceptionCode;
         }
     }
 
