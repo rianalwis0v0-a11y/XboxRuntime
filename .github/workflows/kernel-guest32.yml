@@ -4,6 +4,7 @@ name: Kernel host and guest32 build/tests
 on:
   push:
     branches:
+      - work/guest-execution-diagnostics
       - main
       - work/kernel-execution-backend
       - work/kernel-combined-clean-import
