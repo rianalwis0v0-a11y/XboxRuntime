@@ -125,7 +125,7 @@ int main() {
         g_exceptionHookCalls != 1 || g_exitSignals != 1 ||
         static_cast<DWORD>(g_lastExceptionCode) != EXCEPTION_ACCESS_VIOLATION) {
         std::fprintf(stderr,
-            "FAIL: title-thread SEH status=0x%08X exit=0x%08lX hooks=%ld signals=%ld exception=0x%08lX\\n",
+            "FAIL: title-thread SEH status=0x%08X exit=0x%08lX hooks=%ld signals=%ld exception=0x%08lX\n",
             static_cast<unsigned>(faultStatus), faultExitCode,
             g_exceptionHookCalls, g_exitSignals,
             static_cast<DWORD>(g_lastExceptionCode));
