@@ -26,7 +26,7 @@ int main() {
         return 15;
 
     HANDLE directory = nullptr;
-    LONG status = K_NtCreateDirectoryObject(&directory, &attributes);
+    status = K_NtCreateDirectoryObject(&directory, &attributes);
     if (status != 0 || !directory) return 1;
     void* payload = nullptr;
     if (!XboxKernelAcquireObjectReference(directory,
