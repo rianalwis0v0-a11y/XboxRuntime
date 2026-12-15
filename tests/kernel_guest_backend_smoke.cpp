@@ -197,9 +197,9 @@ int main() {
     if (execute != 0)
         return Fail("32-bit guest entry did not start", execute, &backend, image, stop);
 
-    /* Process/thread detach TLS callbacks are delivered during guest shutdown.
-     * Stop the guest before waiting for the detach marker; waiting first leaves
-     * the guest alive and can never observe DLL_PROCESS_DETACH. */
+    /* Stop the guest before inspecting shared markers. The current backend
+     * force-terminates a still-running title process, so manually mapped XBE
+     * process-detach callbacks are not run on this forced-stop path. */
     backend.stopGuest(backend.context);
     backend.stopGuest = nullptr;
 
