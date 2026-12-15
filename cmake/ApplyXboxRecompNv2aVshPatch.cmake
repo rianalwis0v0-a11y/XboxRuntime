@@ -410,3 +410,23 @@ static DXGI_FORMAT default_input_format(int vreg, DWORD fvf)
 endif()
 
 message(STATUS "Applied XboxRuntime NV2A vertex-shader microcode layout patch to pinned xboxrecomp")
+# The Xbox A8R8G8B8 framebuffer is BGRA byte order on little-endian hosts.
+# Match the D3D11 swap-chain format so a completed NV2A render surface can be
+# copied directly to the window backbuffer without a CPU readback/conversion.
+set(_device_c "${_xbr_root}/src/d3d/d3d8_device.c")
+if(NOT EXISTS "${_device_c}")
+    message(FATAL_ERROR "Pinned xboxrecomp D3D8 device source is missing")
+endif()
+file(READ "${_device_c}" _device_src)
+string(FIND "${_device_src}" "XBOXRUNTIME_NV2A_PRESENT_BACKBUFFER_FORMAT_PATCH" _present_format_patched)
+if(_present_format_patched LESS 0)
+    set(_old_backbuffer_format "scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;")
+    set(_new_backbuffer_format "scd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; /* XBOXRUNTIME_NV2A_PRESENT_BACKBUFFER_FORMAT_PATCH */")
+    string(FIND "${_device_src}" "${_old_backbuffer_format}" _backbuffer_format_pos)
+    if(_backbuffer_format_pos LESS 0)
+        message(FATAL_ERROR "Could not locate pinned D3D8 swap-chain format assignment")
+    endif()
+    string(REPLACE "${_old_backbuffer_format}" "${_new_backbuffer_format}"
+        _device_src "${_device_src}")
+    file(WRITE "${_device_c}" "${_device_src}")
+endif()
