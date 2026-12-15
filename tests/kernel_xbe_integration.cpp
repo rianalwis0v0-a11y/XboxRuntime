@@ -328,9 +328,12 @@ int wmain(int argc, wchar_t** argv) {
                             "FAIL: expected three host presents and nonzero MMIO/DMA activity.\n");
                         result = 19;
                     }
-                    if (!result && (stats[1] == 0 || stats[2] < 3 || width < 32 || height < 32 ||
-                        bytesPerPixel != 4 || pitch < width * bytesPerPixel ||
-                        std::uint64_t(colorOffset) + std::uint64_t(pitch) * height > 64ull * 1024ull * 1024ull)) {
+                    if (result) {
+                        /* Presentation or MMIO/DMA diagnostics already failed. */
+                    } else if (stats[1] == 0 || stats[2] < 3 || width < 32 || height < 32 ||
+                               bytesPerPixel != 4 || pitch < width * bytesPerPixel ||
+                               std::uint64_t(colorOffset) + std::uint64_t(pitch) * height >
+                                   64ull * 1024ull * 1024ull) {
                         std::fprintf(stderr, "FAIL: triangle did not produce a valid submitted draw/surface.\n");
                         result = 16;
                     } else {
