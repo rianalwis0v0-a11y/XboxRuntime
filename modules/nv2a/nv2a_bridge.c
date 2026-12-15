@@ -944,6 +944,7 @@ uint64_t __cdecl XboxNV2A_ReadRegister(
     if (access_size != 1 && access_size != 2 && access_size != 4)
         return 0;
 
+    ++g_mmio_read_count;
     return nv2a_mmio_read(g_gpu, (hwaddr)register_offset, access_size);
 }
 
@@ -959,6 +960,7 @@ int __cdecl XboxNV2A_WriteRegister(
     if (access_size != 1 && access_size != 2 && access_size != 4)
         return 2;
 
+    ++g_mmio_write_count;
     nv2a_mmio_write(g_gpu, (hwaddr)register_offset, value, access_size);
 
     /* PFIFO CACHE1 DMA mode: a PUT write kicks the validated software pusher. */
@@ -3528,8 +3530,11 @@ int __cdecl XboxNV2A_SubmitDMAInstance(uint32_t channel, uint32_t instance_offse
 
     const int result = resolve_dma_instance(instance_offset, 0u, 0u, &dma);
     if (result != 0) return 2 + result;
-    return submit_dma_pushbuffer_info(channel, &dma, get, put,
-                                      new_get, methods_submitted);
+    const int submit_result = submit_dma_pushbuffer_info(
+        channel, &dma, get, put, new_get, methods_submitted);
+    if (submit_result == 0)
+        ++g_dma_push_count;
+    return submit_result;
 }
 
 static int walk_pushbuffer(uint32_t offset, uint32_t byte_length, uint32_t* submitted, int dispatch)
