@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using ModuleStart = int (__cdecl*)();
@@ -144,7 +145,7 @@ int wmain(int argc, wchar_t** argv) {
     XBE_EXECUTION_BACKEND_V2 backend{};
     backend.size = sizeof(backend);
     backend.version = XBE_EXECUTION_BACKEND_V2_VERSION;
-    if (!result && (getBackend(&backend) != 0 ||
+    if (!result && (getBackend(&backend) != 0 || !backend.stopGuest ||
                     registerBackend(&backend) != 0)) {
         std::fprintf(stderr, "FAIL: ABI v2 provider registration\n");
         result = 11;
@@ -245,7 +246,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (presentCount >= 3u) break;
                 Sleep(10);
             }
-            std::printf("NV2A host presentations before stop: %u\\n", presentCount);
+            std::printf("NV2A host presentations before stop: %u\n", presentCount);
         } else {
             Sleep(250);
         }
@@ -259,23 +260,23 @@ int wmain(int argc, wchar_t** argv) {
             std::uint32_t stats[9]{};
             std::uint32_t surface[10]{};
             if (getGpuDiagnostics(stats, surface) != ERROR_SUCCESS) {
-                std::fprintf(stderr, "FAIL: NV2A renderer did not expose a synchronized surface snapshot.\\n");
+                std::fprintf(stderr, "FAIL: NV2A renderer did not expose a synchronized surface snapshot.\n");
                 result = 15;
             } else {
                 const std::uint32_t width = surface[0], height = surface[1];
                 const std::uint32_t bytesPerPixel = surface[4];
                 const std::uint32_t pitch = surface[6], colorOffset = surface[8];
-                std::printf("NV2A stats: frames=%u draws=%u vertices=%u methods=%u ignored=%u clears=%u mmioReads=%u mmioWrites=%u dmaPushes=%u\\n",
+                std::printf("NV2A stats: frames=%u draws=%u vertices=%u methods=%u ignored=%u clears=%u mmioReads=%u mmioWrites=%u dmaPushes=%u\n",
                     stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
                     stats[6], stats[7], stats[8]);
-                std::printf("NV2A surface: %ux%u bpp=%u pitch=%u colorOffset=0x%08X\\n",
+                std::printf("NV2A surface: %ux%u bpp=%u pitch=%u colorOffset=0x%08X\n",
                     width, height, bytesPerPixel, pitch, colorOffset);
                 const std::uint32_t presentCount = getPresentationCount();
-                std::printf("NV2A host presentations: %u\\n", presentCount);
+                std::printf("NV2A host presentations: %u\n", presentCount);
                 if (presentCount < 3u || stats[6] == 0u ||
                     stats[7] == 0u || stats[8] == 0u) {
                     std::fprintf(stderr,
-                        "FAIL: expected three host presents and nonzero MMIO/DMA activity.\\n");
+                        "FAIL: expected three host presents and nonzero MMIO/DMA activity.\n");
                     result = 19;
                 }
                 if (!result && (stats[1] == 0u || stats[2] < 3u ||
@@ -283,7 +284,7 @@ int wmain(int argc, wchar_t** argv) {
                     bytesPerPixel != 4u || pitch < width * bytesPerPixel ||
                     std::uint64_t(colorOffset) + std::uint64_t(pitch) * height >
                         64ull * 1024ull * 1024ull)) {
-                    std::fprintf(stderr, "FAIL: triangle did not produce a valid submitted draw/surface.\\n");
+                    std::fprintf(stderr, "FAIL: triangle did not produce a valid submitted draw/surface.\n");
                     result = 16;
                 }
                 if (!result) {
@@ -294,16 +295,16 @@ int wmain(int argc, wchar_t** argv) {
                     std::uint8_t inside[4]{}, outside[4]{};
                     if (readGpuVram(insideOffset, inside, sizeof(inside)) != ERROR_SUCCESS ||
                         readGpuVram(outsideOffset, outside, sizeof(outside)) != ERROR_SUCCESS) {
-                        std::fprintf(stderr, "FAIL: framebuffer pixel readback failed.\\n");
+                        std::fprintf(stderr, "FAIL: framebuffer pixel readback failed.\n");
                         result = 17;
                     } else {
-                        std::printf("Framebuffer center RGBA bytes: %02X %02X %02X %02X\\n",
+                        std::printf("Framebuffer center RGBA bytes: %02X %02X %02X %02X\n",
                             inside[0], inside[1], inside[2], inside[3]);
-                        std::printf("Framebuffer outside RGBA bytes: %02X %02X %02X %02X\\n",
+                        std::printf("Framebuffer outside RGBA bytes: %02X %02X %02X %02X\n",
                             outside[0], outside[1], outside[2], outside[3]);
                         const bool centerNonzero = inside[0] || inside[1] || inside[2];
                         if (!centerNonzero || std::memcmp(inside, outside, sizeof(inside)) == 0) {
-                            std::fprintf(stderr, "FAIL: expected inside-triangle pixel to differ from outside pixel.\\n");
+                            std::fprintf(stderr, "FAIL: expected inside-triangle pixel to differ from outside pixel.\n");
                             result = 18;
                         } else {
                             std::puts("PASS: framebuffer readback contains distinct inside/outside triangle pixels.");
