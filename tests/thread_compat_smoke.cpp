@@ -3,6 +3,13 @@
 #include <cstdio>
 #include <cstdint>
 
+// This isolated KTHREAD test does not link the full guest kernel backend.
+// The SEH hooks are supplied by kernel_compat.cpp in the real guest runtime.
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS*) {
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+extern "C" void __cdecl XboxKernelSignalGuestExit() {}
+
 struct ThreadProbe {
     HANDLE finished = nullptr;
     volatile LONG workerRan = 0;
