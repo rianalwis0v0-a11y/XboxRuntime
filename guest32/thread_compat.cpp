@@ -67,6 +67,22 @@ XboxGuestKThread* CurrentGuestKThread() {
     return g_currentThread;
 }
 
+DWORD RunGuestSystemRoutine(GuestThreadContext* context) {
+    __try {
+        if (context->systemRoutine)
+            context->systemRoutine(context->startRoutine, context->startContext);
+        else if (context->startRoutine)
+            context->startRoutine(context->startContext);
+        return ERROR_SUCCESS;
+    } __except(XboxKernelHandleGuestException(GetExceptionInformation())) {
+        // Title-created threads execute outside XboxKernelStartXbe's SEH frame.
+        // Capture their fault and wake the lifecycle thread for a structured report.
+        const DWORD exitCode = GetExceptionCode();
+        XboxKernelSignalGuestExit();
+        return exitCode;
+    }
+}
+
 DWORD WINAPI GuestSystemThreadStart(void* parameter) {
     std::unique_ptr<GuestThreadStartPayload> payload(
         static_cast<GuestThreadStartPayload*>(parameter));
@@ -75,19 +91,7 @@ DWORD WINAPI GuestSystemThreadStart(void* parameter) {
     InitializeGuestKThread(&context->thread, context->tlsData);
     g_currentThread = &context->thread;
 
-    DWORD exitCode = ERROR_SUCCESS;
-    __try {
-        if (context->systemRoutine)
-            context->systemRoutine(context->startRoutine, context->startContext);
-        else if (context->startRoutine)
-            context->startRoutine(context->startContext);
-    } __except(XboxKernelHandleGuestException(GetExceptionInformation())) {
-        // Title-created threads execute outside XboxKernelStartXbe's SEH frame.
-        // Capture their fault and wake the lifecycle thread for a structured report.
-        exitCode = GetExceptionCode();
-        XboxKernelSignalGuestExit();
-    }
-
+    const DWORD exitCode = RunGuestSystemRoutine(context.get());
     g_currentThread = nullptr;
     return exitCode;
 }
