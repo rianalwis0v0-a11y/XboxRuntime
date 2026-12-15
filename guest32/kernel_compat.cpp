@@ -2895,6 +2895,8 @@ extern "C" __declspec(naked) void KernelDispatch(){
     io_set_completion: jmp K_IoSetIoCompletion
     nt_create_directory_object: jmp K_NtCreateDirectoryObject
     nt_open_directory_object: jmp K_NtOpenDirectoryObject
+    nt_open_symbolic_link_object: jmp K_NtOpenSymbolicLinkObject
+    nt_query_directory_object: jmp K_NtQueryDirectoryObject
     nt_create_io_completion: jmp K_NtCreateIoCompletion
     nt_query_io_completion: jmp K_NtQueryIoCompletion
     nt_remove_io_completion: jmp K_NtRemoveIoCompletion
