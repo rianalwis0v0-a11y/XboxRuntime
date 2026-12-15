@@ -3,6 +3,14 @@
 #include <cstdio>
 #include <cstdint>
 
+// The thread-start smoke test links thread_compat.cpp in isolation. These
+// host-kernel exception hooks are exercised only by the guest runtime, not by
+// this KTHREAD layout/startup test, so provide test-local no-op definitions.
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS*) {
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+extern "C" void __cdecl XboxKernelSignalGuestExit() {}
+
 struct ThreadProbe {
     HANDLE finished = nullptr;
     volatile LONG workerRan = 0;
