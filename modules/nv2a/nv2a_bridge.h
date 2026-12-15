@@ -308,6 +308,8 @@ typedef struct XboxNV2A_STATS {
 __declspec(dllexport) int __cdecl XboxNV2A_GetStats(
     XboxNV2A_STATS* output
 );
+/* Number of translated frames successfully copied and presented. */
+__declspec(dllexport) uint32_t __cdecl XboxNV2A_GetPresentationCount(void);
 
 #ifdef __cplusplus
 }
