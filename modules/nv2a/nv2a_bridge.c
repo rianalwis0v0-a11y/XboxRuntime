@@ -37,7 +37,7 @@ static int g_started;
 static uint32_t g_mmio_read_count;
 static uint32_t g_mmio_write_count;
 static uint32_t g_dma_push_count;
-static uint32_t g_present_count;
+static volatile LONG g_present_count;
 static IDirect3D8* g_d3d8_factory;
 static IDirect3DDevice8* g_d3d8_device;
 static uint32_t g_transform_execution_mode;
@@ -831,7 +831,7 @@ int __cdecl ModuleStartWithMemory(void* sharedMemory, uint32_t sharedMemorySize)
     g_mmio_read_count = 0;
     g_mmio_write_count = 0;
     g_dma_push_count = 0;
-    g_present_count = 0;
+    InterlockedExchange(&g_present_count, 0);
     // The combined kernel maps one named section into both the host and x86
     // guest. The provider must use that exact backing store: a private VRAM
     // allocation would make guest CPU writes invisible to NV2A DMA/PGRAPH.
@@ -2020,7 +2020,7 @@ static int present_surface_to_window(void)
     if (FAILED(hr))
         return 7;
 
-    ++g_present_count;
+    InterlockedIncrement(&g_present_count);
     return 0;
 }
 
@@ -3655,7 +3655,7 @@ int __cdecl XboxNV2A_GetStats(XboxNV2A_STATS* output)
 
 uint32_t __cdecl XboxNV2A_GetPresentationCount(void)
 {
-    return g_present_count;
+    return (uint32_t)InterlockedCompareExchange(&g_present_count, 0, 0);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
