@@ -352,8 +352,10 @@ vertex indices by fetching each referenced element through the existing
 VERTEX_A/VERTEX_B DMA array path. It checks index count, output capacity, and
 that every fetched vertex has a consistent host stride/FVF. Tests cover
 reordered and repeated indices plus null-input and undersized-output rejection.
-This is the index-to-vertex expansion primitive; NV097 ARRAY_ELEMENT16/32
-packet accumulation and the indexed draw submission path are still pending.
+This section describes the standalone indexed-vertex expansion helper. The later
+`NV097 inline indexed drawing` section below documents the implemented
+ARRAY_ELEMENT16/32 accumulation and indexed draw submission path. Full indexed
+DMA execution and retail-title coverage remain separate validation work.
 
 
 ## NV097 inline indexed drawing
