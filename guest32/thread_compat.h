@@ -54,8 +54,8 @@ extern "C" LONG NTAPI K_PsCreateSystemThread(
     PVOID StartContext,
     BOOLEAN DebuggerThread);
 
-int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception);
-void __cdecl XboxKernelSignalGuestExit();
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception);
+extern "C" void __cdecl XboxKernelSignalGuestExit();
 
 void XboxKernelInitializeCurrentThread();
 HANDLE XboxKernelResolveThreadHandle(HANDLE thread);
