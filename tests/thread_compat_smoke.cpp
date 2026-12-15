@@ -5,10 +5,25 @@
 
 // This isolated KTHREAD test does not link the full guest kernel backend.
 // The SEH hooks are supplied by kernel_compat.cpp in the real guest runtime.
-extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS*) {
+static volatile LONG g_exceptionHookCalls = 0;
+static volatile LONG g_exitSignals = 0;
+static volatile LONG g_lastExceptionCode = 0;
+
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception) {
+    InterlockedIncrement(&g_exceptionHookCalls);
+    if (exception && exception->ExceptionRecord)
+        InterlockedExchange(&g_lastExceptionCode,
+            static_cast<LONG>(exception->ExceptionRecord->ExceptionCode));
     return EXCEPTION_EXECUTE_HANDLER;
 }
-extern "C" void __cdecl XboxKernelSignalGuestExit() {}
+extern "C" void __cdecl XboxKernelSignalGuestExit() {
+    InterlockedIncrement(&g_exitSignals);
+}
+
+static VOID NTAPI ProbeFaultStart(PVOID) {
+    ULONG_PTR information[2] = { 1u, 0xDEADBEEFu };
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, information);
+}
 
 struct ThreadProbe {
     HANDLE finished = nullptr;
@@ -94,6 +109,31 @@ int main() {
 
     CloseHandle(thread);
     CloseHandle(probe.finished);
-    std::puts("PASS: PsCreateSystemThreadEx stdcall ABI, suspended start, KTHREAD stack/TLS layout.");
+
+    // A title-created thread has no XboxKernelStartXbe SEH frame. Verify its
+    // exception is routed through the host diagnostic hook and wakes shutdown.
+    HANDLE faultThread = nullptr;
+    HANDLE faultThreadId = nullptr;
+    const LONG faultStatus = K_PsCreateSystemThreadEx(
+        &faultThread, 0, 0x4000, 0, &faultThreadId, ProbeFaultStart, nullptr,
+        FALSE, FALSE, nullptr);
+    DWORD faultExitCode = 0;
+    if (faultStatus != 0 || !faultThread ||
+        WaitForSingleObject(faultThread, 5000) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(faultThread, &faultExitCode) ||
+        faultExitCode != EXCEPTION_ACCESS_VIOLATION ||
+        g_exceptionHookCalls != 1 || g_exitSignals != 1 ||
+        static_cast<DWORD>(g_lastExceptionCode) != EXCEPTION_ACCESS_VIOLATION) {
+        std::fprintf(stderr,
+            "FAIL: title-thread SEH status=0x%08X exit=0x%08lX hooks=%ld signals=%ld exception=0x%08lX\\n",
+            static_cast<unsigned>(faultStatus), faultExitCode,
+            g_exceptionHookCalls, g_exitSignals,
+            static_cast<DWORD>(g_lastExceptionCode));
+        if (faultThread) CloseHandle(faultThread);
+        return 7;
+    }
+    CloseHandle(faultThread);
+
+    std::puts("PASS: PsCreateSystemThreadEx startup/TLS and detached-thread SEH diagnostics.");
     return 0;
 }
