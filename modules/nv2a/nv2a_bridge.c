@@ -607,7 +607,7 @@ static void submit_pgraph_method(uint32_t channel, uint32_t subchannel, uint32_t
      * NV097_NO_OPERATION/FIRE_INTERRUPT method with PB_FINISHED (0xFAB) as
      * its frame-ready marker. Both paths flush translated draws and present
      * the active Xbox surface to the host swap-chain. */
-    if ((method == NV097_FLIP_INCREMENT_WRITE && parameter != 0u) ||
+    if (method == NV097_FLIP_INCREMENT_WRITE ||
         (method == NV097_NO_OPERATION && parameter == 0x0FABu)) {
         pgraph_method(g_gpu, subchannel, method, parameter);
         pgraph_d3d11_flush();
