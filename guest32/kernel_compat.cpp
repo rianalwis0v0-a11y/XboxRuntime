@@ -2208,7 +2208,6 @@ extern "C" LONG __stdcall K_NtResumeThread(HANDLE thread, ULONG* previous) {
     return 0;
 }
 extern "C" void __stdcall K_Unsupported(uint32_t ordinal){char b[128];sprintf_s(b,"[XboxKernel] Unsupported import ordinal %u; aborting guest thread.\n",ordinal);OutputDebugStringA(b);ULONG_PTR parameter=ordinal;RaiseException(0xC000001D,EXCEPTION_NONCONTINUABLE,1,&parameter);}
-extern "C" void __stdcall K_AvSendTVEncoderOption(void*, uint32_t, uint32_t, uint32_t*) { K_Unsupported(2); }
 }
 extern "C" __declspec(naked) void KernelDispatch(){
     __asm {
