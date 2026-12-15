@@ -19,6 +19,7 @@ using GetReserveDiagnostic = int (__cdecl*)(int*, DWORD*, DWORD*);
 using GetGpuDiagnostics = int (__cdecl*)(std::uint32_t*, std::uint32_t*);
 using ReadGpuVram = int (__cdecl*)(std::uint32_t, void*, std::uint32_t);
 using GetPresentationCount = std::uint32_t (__cdecl*)();
+using WaitForGuestExit = int (__cdecl*)(std::uint32_t, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*);
 
 static bool ReadFileBytes(const wchar_t* path, std::vector<std::uint8_t>& bytes) {
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -108,6 +109,8 @@ int wmain(int argc, wchar_t** argv) {
         GetProcAddress(kernel, "XboxKernelReadGpuVram"));
     auto getPresentationCount = reinterpret_cast<GetPresentationCount>(
         GetProcAddress(nv2a, "XboxNV2A_GetPresentationCount"));
+    auto waitForExit = reinterpret_cast<WaitForGuestExit>(
+        GetProcAddress(kernel, "XboxKernelWaitForGuestExit"));
     auto loaderStart = reinterpret_cast<ModuleStart>(GetProcAddress(loader, "ModuleStart"));
     auto loaderStop = reinterpret_cast<ModuleStop>(GetProcAddress(loader, "ModuleStop"));
     auto registerBackend = reinterpret_cast<RegisterBackendV2>(
@@ -250,6 +253,22 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             Sleep(250);
         }
+
+        /* Probe the guest-exit channel before forcing shutdown. This is
+         * diagnostic only: a timeout is expected until graceful title return
+         * is implemented, while a broken pipe indicates an early guest exit. */
+        std::uint32_t exitCode = 0xFFFFFFFFu, tlsIndexCleared = 0xFFFFFFFFu;
+        std::uint32_t exceptionInstruction = 0xFFFFFFFFu, accessType = 0xFFFFFFFFu;
+        std::uint32_t faultAddress = 0xFFFFFFFFu, faultProtection = 0xFFFFFFFFu;
+        std::uint32_t faultState = 0xFFFFFFFFu, eax = 0xFFFFFFFFu, ebx = 0xFFFFFFFFu;
+        std::uint32_t ecx = 0xFFFFFFFFu, edx = 0xFFFFFFFFu, esi = 0xFFFFFFFFu;
+        std::uint32_t edi = 0xFFFFFFFFu, ebp = 0xFFFFFFFFu, esp = 0xFFFFFFFFu;
+        const int guestWait = waitForExit(100u, &exitCode, &tlsIndexCleared,
+            &exceptionInstruction, &accessType, &faultAddress, &faultProtection,
+            &faultState, &eax, &ebx, &ecx, &edx, &esi, &edi, &ebp, &esp);
+        std::printf("Guest exit probe: status=%d exit=0x%08X tlsIndexCleared=%u exceptionIP=0x%08X accessType=0x%08X fault=0x%08X\\n",
+            guestWait, exitCode, tlsIndexCleared, exceptionInstruction,
+            accessType, faultAddress);
 
         /* The current guest backend has no graceful title-return path yet.
          * Stop the guest explicitly, but keep the XBE and GPU mappings alive
