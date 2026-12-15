@@ -36,6 +36,9 @@ using XboxGuestStartRoutine = VOID (NTAPI *)(PVOID);
 using XboxGuestSystemRoutine = VOID (NTAPI *)(XboxGuestStartRoutine, PVOID);
 
 extern "C" XboxGuestKThread* NTAPI K_KeGetCurrentThread();
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception);
+extern "C" void __cdecl XboxKernelSignalGuestExit();
+
 extern "C" LONG NTAPI K_PsCreateSystemThreadEx(
     PHANDLE ThreadHandle,
     SIZE_T ThreadExtensionSize,
