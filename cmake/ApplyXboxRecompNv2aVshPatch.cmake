@@ -430,3 +430,17 @@ if(_present_format_patched LESS 0)
         _device_src "${_device_src}")
     file(WRITE "${_device_c}" "${_device_src}")
 endif()
+
+# Explicitly request BGRA support from D3D11 when creating the device.
+string(FIND "${_device_src}" "XBOXRUNTIME_NV2A_BGRA_DEVICE_SUPPORT_PATCH" _bgra_support_patched)
+if(_bgra_support_patched LESS 0)
+    set(_old_create_flags "UINT create_flags = 0;")
+    set(_new_create_flags "UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT; /* XBOXRUNTIME_NV2A_BGRA_DEVICE_SUPPORT_PATCH */")
+    string(FIND "${_device_src}" "${_old_create_flags}" _create_flags_pos)
+    if(_create_flags_pos LESS 0)
+        message(FATAL_ERROR "Could not locate pinned D3D11 device creation flags")
+    endif()
+    string(REPLACE "${_old_create_flags}" "${_new_create_flags}"
+        _device_src "${_device_src}")
+    file(WRITE "${_device_c}" "${_device_src}")
+endif()
