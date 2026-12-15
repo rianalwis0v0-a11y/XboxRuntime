@@ -2275,6 +2275,10 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je nt_create_directory_object
         cmp eax, 201
         je nt_open_directory_object
+        cmp eax, 203
+        je nt_open_symbolic_link_object
+        cmp eax, 208
+        je nt_query_directory_object
         cmp eax, 246
         je ob_reference_object_by_handle
         cmp eax, 248
