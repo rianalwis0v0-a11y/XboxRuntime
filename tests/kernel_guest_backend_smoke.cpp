@@ -197,6 +197,15 @@ int main() {
     if (execute != 0)
         return Fail("32-bit guest entry did not start", execute, &backend, image, stop);
 
+    /* Process/thread detach TLS callbacks are delivered during guest shutdown.
+     * Stop the guest before waiting for the detach marker; waiting first leaves
+     * the guest alive and can never observe DLL_PROCESS_DETACH. */
+    const int stopGuestResult = backend.stopGuest(backend.context);
+    if (stopGuestResult != 0)
+        return Fail("guest stop failed before TLS detach validation",
+                    stopGuestResult, &backend, image, stop);
+    backend.stopGuest = nullptr;
+
     const auto readMarker = [&](std::uint32_t offset) {
         std::uint32_t value = 0;
         std::memcpy(&value, image + offset, sizeof(value));
@@ -220,7 +229,6 @@ int main() {
                     5, &backend, image, stop);
     }
 
-    backend.stopGuest(backend.context);
     backend.releaseImage(image, backend.context);
     stop();
     FreeLibrary(module);
