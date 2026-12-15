@@ -18,6 +18,9 @@ struct Stats {
     uint32_t methods_handled;
     uint32_t methods_ignored;
     uint32_t clears;
+    uint32_t mmio_reads;
+    uint32_t mmio_writes;
+    uint32_t dma_pushes;
 };
 using StatsFn = int (__cdecl*)(Stats*);
 
@@ -1910,8 +1913,9 @@ int main() {
     flush();
 
     Stats stats{};
-    if (getStats(&stats) != 0 || stats.methods_handled < 3) {
-        std::cerr << "FAIL: PGRAPH statistics did not record submitted methods\n";
+    if (getStats(&stats) != 0 || stats.methods_handled < 3 ||
+        stats.mmio_reads == 0 || stats.mmio_writes == 0 || stats.dma_pushes == 0) {
+        std::cerr << "FAIL: NV2A statistics did not record MMIO, DMA, and PGRAPH activity\n";
         stop();
         return 1;
     }
