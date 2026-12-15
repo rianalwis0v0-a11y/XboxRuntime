@@ -8,6 +8,7 @@
 #include "nv2a_state.h"
 #include "nv2a_pgraph_d3d11.h"
 #include "d3d8_xbox.h"
+#include "d3d8_internal.h"
 #include "d3d8_swizzle.h"
 #include "d3d8_vsh.h"
 
@@ -36,6 +37,7 @@ static int g_started;
 static uint32_t g_mmio_read_count;
 static uint32_t g_mmio_write_count;
 static uint32_t g_dma_push_count;
+static uint32_t g_present_count;
 static IDirect3D8* g_d3d8_factory;
 static IDirect3DDevice8* g_d3d8_device;
 static uint32_t g_transform_execution_mode;
@@ -194,6 +196,7 @@ static int g_surface_bound;
 
 static int update_surface_target(void);
 static void sync_surface_to_vram(void);
+static int present_surface_to_window(void);
 static void release_surface_targets(void);
 
 
@@ -600,6 +603,18 @@ static int apply_nv2a_combiner_method(uint32_t method, uint32_t parameter)
 static void submit_pgraph_method(uint32_t channel, uint32_t subchannel, uint32_t method,
                                  uint32_t parameter)
 {
+    /* A normal NV097 flip marks a completed frame. PBKIT homebrew uses the
+     * NV097_NO_OPERATION/FIRE_INTERRUPT method with PB_FINISHED (0xFAB) as
+     * its frame-ready marker. Both paths flush translated draws and present
+     * the active Xbox surface to the host swap-chain. */
+    if ((method == NV097_FLIP_INCREMENT_WRITE && parameter != 0u) ||
+        (method == NV097_NO_OPERATION && parameter == 0x0FABu)) {
+        pgraph_method(g_gpu, subchannel, method, parameter);
+        pgraph_d3d11_flush();
+        (void)present_surface_to_window();
+        return;
+    }
+
     /* Kelvin transform program and constant upload ports. */
     if (method == 0x1E94u) {
         g_transform_execution_mode = parameter;
@@ -816,6 +831,7 @@ int __cdecl ModuleStartWithMemory(void* sharedMemory, uint32_t sharedMemorySize)
     g_mmio_read_count = 0;
     g_mmio_write_count = 0;
     g_dma_push_count = 0;
+    g_present_count = 0;
     // The combined kernel maps one named section into both the host and x86
     // guest. The provider must use that exact backing store: a private VRAM
     // allocation would make guest CPU writes invisible to NV2A DMA/PGRAPH.
@@ -1931,6 +1947,68 @@ static void sync_surface_to_vram(void)
 
     if (g_zeta_surface)
         (void)copy_zeta_surface_to_vram(g_zeta_surface, &g_bound_surface_info);
+}
+
+/* Present the translated Xbox color surface without a CPU readback. The
+ * swap-chain uses BGRA8 to match the common Xbox A8R8G8B8 framebuffer byte
+ * layout. Unsupported size/format combinations are rejected rather than
+ * displaying stale or incorrectly interpreted pixels. */
+static int present_surface_to_window(void)
+{
+    if (!g_surface_bound || !g_color_surface || !g_d3d8_device)
+        return 1;
+
+    ID3D11DeviceContext* context = d3d8_GetD3D11Context();
+    IDXGISwapChain* swap_chain = d3d8_GetSwapChain();
+    if (!context || !swap_chain)
+        return 2;
+
+    D3D8Surface* source = (D3D8Surface*)g_color_surface;
+    if (!source->d3d11_texture)
+        return 3;
+
+    ID3D11Texture2D* back_buffer = NULL;
+    HRESULT hr = IDXGISwapChain_GetBuffer(
+        swap_chain, 0, &IID_ID3D11Texture2D, (void**)&back_buffer);
+    if (FAILED(hr) || !back_buffer)
+        return 4;
+
+    D3D11_TEXTURE2D_DESC source_desc, back_desc;
+    ID3D11Texture2D_GetDesc(source->d3d11_texture, &source_desc);
+    ID3D11Texture2D_GetDesc(back_buffer, &back_desc);
+    if (source_desc.Width != back_desc.Width ||
+        source_desc.Height != back_desc.Height ||
+        source_desc.Format != back_desc.Format ||
+        source_desc.SampleDesc.Count != back_desc.SampleDesc.Count ||
+        source_desc.SampleDesc.Count != 1u) {
+        ID3D11Texture2D_Release(back_buffer);
+        return 5;
+    }
+
+    ID3D11DeviceContext_CopyResource(
+        context, (ID3D11Resource*)back_buffer,
+        (ID3D11Resource*)source->d3d11_texture);
+    ID3D11Texture2D_Release(back_buffer);
+
+    /* Pump the renderer window's message queue before the synchronous
+     * VSync presentation. Do not terminate the host process on WM_QUIT. */
+    MSG message;
+    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT)
+            return 6;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    if (!g_d3d8_device->lpVtbl || !g_d3d8_device->lpVtbl->Present)
+        return 7;
+    hr = g_d3d8_device->lpVtbl->Present(
+        g_d3d8_device, NULL, NULL, NULL, NULL);
+    if (FAILED(hr))
+        return 8;
+
+    ++g_present_count;
+    return 0;
 }
 
 static void release_surface_targets(void)
@@ -3553,7 +3631,15 @@ int __cdecl XboxNV2A_GetStats(XboxNV2A_STATS* output)
     output->methods_ignored = stats.methods_ignored >= g_pgraph_fallback_methods
         ? stats.methods_ignored - g_pgraph_fallback_methods : 0;
     output->clears = stats.clears;
+    output->mmio_reads = g_mmio_read_count;
+    output->mmio_writes = g_mmio_write_count;
+    output->dma_pushes = g_dma_push_count;
     return 0;
+}
+
+uint32_t __cdecl XboxNV2A_GetPresentationCount(void)
+{
+    return g_present_count;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
