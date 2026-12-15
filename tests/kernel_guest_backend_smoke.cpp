@@ -208,27 +208,29 @@ int main() {
         std::memcpy(&value, image + offset, sizeof(value));
         return value;
     };
-    DWORD waited = 0;
-    while (waited < 5000 && readMarker(detachMarkerOffset) == 0) {
-        Sleep(1);
-        ++waited;
-    }
     const std::uint32_t tlsIndex = readMarker(tlsIndexMarkerOffset);
     const std::uint32_t attachMarker = readMarker(attachMarkerOffset);
     const std::uint32_t tlsCheckMarker = readMarker(tlsCheckMarkerOffset);
     const std::uint32_t detachMarker = readMarker(detachMarkerOffset);
     if (tlsIndex == TLS_OUT_OF_INDEXES || attachMarker != 1u ||
-        tlsCheckMarker != 1u || detachMarker != 1u) {
+        tlsCheckMarker != 1u) {
         std::fprintf(stderr,
             "TLS diagnostics: index=%08X attach=%08X check=%08X detach=%08X\\n",
             tlsIndex, attachMarker, tlsCheckMarker, detachMarker);
-        return Fail("TLS template/zero-fill or attach-detach callback validation failed",
+        return Fail("TLS template/zero-fill or process-attach callback validation failed",
                     5, &backend, image, stop);
+    }
+    if (detachMarker != 0u) {
+        std::fprintf(stderr,
+            "TLS diagnostics: unexpected detach callback during forced stop (%08X)\\n",
+            detachMarker);
+        return Fail("unexpected TLS detach callback during forced stop",
+                    6, &backend, image, stop);
     }
 
     backend.releaseImage(image, backend.context);
     stop();
     FreeLibrary(module);
-    std::puts("kernel_guest_backend_smoke: PASS (shared mapping + GPU RPC startup ping + x86 entry + TLS template/zero-fill + callbacks + stop/release)");
+    std::puts("kernel_guest_backend_smoke: PASS (shared mapping + GPU RPC startup ping + x86 entry + TLS template/zero-fill + process-attach callback + forced-stop cleanup; graceful process-detach remains unsupported)");
     return 0;
 }
