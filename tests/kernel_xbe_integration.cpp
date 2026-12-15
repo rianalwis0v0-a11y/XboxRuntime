@@ -266,7 +266,7 @@ int wmain(int argc, wchar_t** argv) {
         const int guestWait = waitForExit(100u, &exitCode, &tlsIndexCleared,
             &exceptionInstruction, &accessType, &faultAddress, &faultProtection,
             &faultState, &eax, &ebx, &ecx, &edx, &esi, &edi, &ebp, &esp);
-        std::printf("Guest exit probe: status=%d exit=0x%08X tlsIndexCleared=%u exceptionIP=0x%08X accessType=0x%08X fault=0x%08X\\n",
+        std::printf("Guest exit probe: status=%d exit=0x%08X tlsIndexCleared=%u exceptionIP=0x%08X accessType=0x%08X fault=0x%08X\n",
             guestWait, exitCode, tlsIndexCleared, exceptionInstruction,
             accessType, faultAddress);
 
