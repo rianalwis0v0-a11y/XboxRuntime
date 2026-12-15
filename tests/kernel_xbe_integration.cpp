@@ -18,6 +18,7 @@ using WaitForGuestExit = int (__cdecl*)(std::uint32_t, std::uint32_t*, std::uint
 using GetReserveDiagnostic = int (__cdecl*)(int*, DWORD*, DWORD*);
 using GetGpuDiagnostics = int (__cdecl*)(std::uint32_t*, std::uint32_t*);
 using ReadGpuVram = int (__cdecl*)(std::uint32_t, void*, std::uint32_t);
+using GetPresentationCount = std::uint32_t (__cdecl*)();
 
 static bool ReadFileBytes(const wchar_t* path, std::vector<std::uint8_t>& bytes) {
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -85,6 +86,15 @@ int wmain(int argc, wchar_t** argv) {
         FreeLibrary(kernel);
         return 7;
     }
+    /* Hold a reference so provider diagnostics remain readable after the
+     * GPU worker releases its own nv2a.dll reference during shutdown. */
+    HMODULE nv2a = LoadLibraryW(L"nv2a.dll");
+    if (!nv2a) {
+        std::fprintf(stderr, "FAIL: LoadLibrary nv2a.dll error=%lu\n", GetLastError());
+        FreeLibrary(loader);
+        FreeLibrary(kernel);
+        return 8;
+    }
 
     auto kernelStart = reinterpret_cast<ModuleStart>(GetProcAddress(kernel, "ModuleStart"));
     auto kernelStop = reinterpret_cast<ModuleStop>(GetProcAddress(kernel, "ModuleStop"));
@@ -98,6 +108,8 @@ int wmain(int argc, wchar_t** argv) {
         GetProcAddress(kernel, "XboxKernelGetGpuDiagnostics"));
     auto readGpuVram = reinterpret_cast<ReadGpuVram>(
         GetProcAddress(kernel, "XboxKernelReadGpuVram"));
+    auto getPresentationCount = reinterpret_cast<GetPresentationCount>(
+        GetProcAddress(nv2a, "XboxNV2A_GetPresentationCount"));
     auto loaderStart = reinterpret_cast<ModuleStart>(GetProcAddress(loader, "ModuleStart"));
     auto loaderStop = reinterpret_cast<ModuleStop>(GetProcAddress(loader, "ModuleStop"));
     auto registerBackend = reinterpret_cast<RegisterBackendV2>(
@@ -105,11 +117,14 @@ int wmain(int argc, wchar_t** argv) {
     auto loadXbe = reinterpret_cast<LoadXbe>(GetProcAddress(loader, "LoadXbe"));
     auto unloadXbe = reinterpret_cast<UnloadXbe>(GetProcAddress(loader, "UnloadXbe"));
     if (!kernelStart || !kernelStop || !getBackend || !waitForExit ||
-        !getReserveDiagnostic || !getGpuDiagnostics || !readGpuVram || !loaderStart || !loaderStop || !registerBackend || !loadXbe || !unloadXbe) {
-        std::fprintf(stderr, "FAIL: required kernel/loader export missing\n");
+        !getReserveDiagnostic || !getGpuDiagnostics || !readGpuVram ||
+        !getPresentationCount || !loaderStart || !loaderStop ||
+        !registerBackend || !loadXbe || !unloadXbe) {
+        std::fprintf(stderr, "FAIL: required kernel/loader/NV2A export missing\n");
+        FreeLibrary(nv2a);
         FreeLibrary(loader);
         FreeLibrary(kernel);
-        return 8;
+        return 9;
     }
 
     int result = 0;
@@ -305,9 +320,17 @@ int wmain(int argc, wchar_t** argv) {
                         stats[6], stats[7], stats[8]);
                     std::printf("NV2A surface: %ux%u bpp=%u pitch=%u colorOffset=0x%08X\n",
                         width, height, bytesPerPixel, pitch, colorOffset);
-                    if (stats[1] == 0 || stats[2] < 3 || width < 32 || height < 32 ||
+                    const std::uint32_t presentCount = getPresentationCount();
+                    std::printf("NV2A host presentations: %u\n", presentCount);
+                    if (presentCount < 3u || stats[6] == 0u ||
+                        stats[7] == 0u || stats[8] == 0u) {
+                        std::fprintf(stderr,
+                            "FAIL: expected three host presents and nonzero MMIO/DMA activity.\n");
+                        result = 19;
+                    }
+                    if (!result && (stats[1] == 0 || stats[2] < 3 || width < 32 || height < 32 ||
                         bytesPerPixel != 4 || pitch < width * bytesPerPixel ||
-                        std::uint64_t(colorOffset) + std::uint64_t(pitch) * height > 64ull * 1024ull * 1024ull) {
+                        std::uint64_t(colorOffset) + std::uint64_t(pitch) * height > 64ull * 1024ull * 1024ull)) {
                         std::fprintf(stderr, "FAIL: triangle did not produce a valid submitted draw/surface.\n");
                         result = 16;
                     } else {
@@ -356,6 +379,7 @@ int wmain(int argc, wchar_t** argv) {
 
     if (loaderStarted) loaderStop();
     if (kernelStarted) kernelStop();
+    FreeLibrary(nv2a);
     FreeLibrary(loader);
     FreeLibrary(kernel);
     if (!result) std::puts("PASS: real NXDK XBE + ABI v2 kernel integration lifecycle.");
