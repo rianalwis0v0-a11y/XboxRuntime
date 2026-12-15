@@ -75,13 +75,22 @@ DWORD WINAPI GuestSystemThreadStart(void* parameter) {
     InitializeGuestKThread(&context->thread, context->tlsData);
     g_currentThread = &context->thread;
 
-    if (context->systemRoutine)
-        context->systemRoutine(context->startRoutine, context->startContext);
-    else if (context->startRoutine)
-        context->startRoutine(context->startContext);
+    DWORD exitCode = ERROR_SUCCESS;
+    __try {
+        if (context->systemRoutine)
+            context->systemRoutine(context->startRoutine, context->startContext);
+        else if (context->startRoutine)
+            context->startRoutine(context->startContext);
+    } __except(XboxKernelHandleGuestException(GetExceptionInformation())) {
+        // A title-created thread is outside XboxKernelStartXbe's SEH frame.
+        // Capture its fault in the same diagnostic record and wake the title
+        // lifecycle thread so the host can receive a structured failure.
+        exitCode = GetExceptionCode();
+        XboxKernelSignalGuestExit();
+    }
 
     g_currentThread = nullptr;
-    return 0;
+    return exitCode;
 }
 
 VOID NTAPI DefaultSystemRoutine(XboxGuestStartRoutine startRoutine, PVOID startContext) {
