@@ -2002,11 +2002,12 @@ static int present_surface_to_window(void)
         (ID3D11Resource*)source->d3d11_texture);
     ID3D11Texture2D_Release(back_buffer);
 
-    if (!g_d3d8_device->lpVtbl || !g_d3d8_device->lpVtbl->Present)
-        hr = E_NOINTERFACE;
-    else
-        hr = g_d3d8_device->lpVtbl->Present(
-            g_d3d8_device, NULL, NULL, NULL, NULL);
+    ID3D11RenderTargetView* default_target = d3d8_GetDefaultRTV();
+    hr = default_target ? d3d8_gamma_begin(default_target) : E_NOINTERFACE;
+    if (SUCCEEDED(hr)) {
+        hr = IDXGISwapChain_Present(swap_chain, 1u, 0u);
+        d3d8_gamma_end(default_target);
+    }
 
     /* CopyResource and Present may change the immediate context's output
      * binding. Restore the Xbox render target before the next guest draw. */
