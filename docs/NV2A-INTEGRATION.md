@@ -1028,3 +1028,17 @@ resolved and bound, but attempts to consume it as texture or vertex source
 memory are rejected before reading VRAM. The smoke test rebinds a live texture
 stage to a write-only object and verifies decoding fails, then restores the
 readable object and verifies decoding succeeds.
+
+
+## NV2A bridge instrumentation
+
+The exported `XboxNV2A_GetStats` snapshot now reports guest-facing MMIO read
+and write counts plus successful DMA pushbuffer submissions. MMIO counters
+advance only for accepted 1-, 2-, or 4-byte accesses through the exported
+register API; internal register reads performed by the bridge are not counted
+as guest accesses. The DMA counter advances only after the pushbuffer has
+passed the complete validation walk and its dispatch walk has completed
+successfully. Failed, rejected, or partially dispatched submissions do not
+increment it. The Windows smoke test asserts all three counters become
+non-zero during its MMIO and DMA-pusher coverage. These are diagnostic counters,
+not cycle-accurate PFIFO performance measurements.
