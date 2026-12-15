@@ -1966,14 +1966,24 @@ static int present_surface_to_window(void)
         return 2;
 
     D3D8Surface* source = (D3D8Surface*)g_color_surface;
-    if (!source->d3d11_texture)
+    if (!source->d3d11_texture || !source->rtv)
         return 3;
+
+    /* Keep the worker-thread window responsive without allowing a close
+     * message to terminate the entire host process. */
+    MSG message;
+    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT)
+            return 4;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
 
     ID3D11Texture2D* back_buffer = NULL;
     HRESULT hr = IDXGISwapChain_GetBuffer(
         swap_chain, 0, &IID_ID3D11Texture2D, (void**)&back_buffer);
     if (FAILED(hr) || !back_buffer)
-        return 4;
+        return 5;
 
     D3D11_TEXTURE2D_DESC source_desc, back_desc;
     ID3D11Texture2D_GetDesc(source->d3d11_texture, &source_desc);
@@ -1984,7 +1994,7 @@ static int present_surface_to_window(void)
         source_desc.SampleDesc.Count != back_desc.SampleDesc.Count ||
         source_desc.SampleDesc.Count != 1u) {
         ID3D11Texture2D_Release(back_buffer);
-        return 5;
+        return 6;
     }
 
     ID3D11DeviceContext_CopyResource(
@@ -1992,22 +2002,22 @@ static int present_surface_to_window(void)
         (ID3D11Resource*)source->d3d11_texture);
     ID3D11Texture2D_Release(back_buffer);
 
-    /* Pump the renderer window's message queue before the synchronous
-     * VSync presentation. Do not terminate the host process on WM_QUIT. */
-    MSG message;
-    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
-        if (message.message == WM_QUIT)
-            return 6;
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-
     if (!g_d3d8_device->lpVtbl || !g_d3d8_device->lpVtbl->Present)
-        return 7;
-    hr = g_d3d8_device->lpVtbl->Present(
-        g_d3d8_device, NULL, NULL, NULL, NULL);
+        hr = E_NOINTERFACE;
+    else
+        hr = g_d3d8_device->lpVtbl->Present(
+            g_d3d8_device, NULL, NULL, NULL, NULL);
+
+    /* CopyResource and Present may change the immediate context's output
+     * binding. Restore the Xbox render target before the next guest draw. */
+    ID3D11RenderTargetView* render_target = source->rtv;
+    ID3D11DepthStencilView* depth_target = g_zeta_surface
+        ? ((D3D8Surface*)g_zeta_surface)->dsv : NULL;
+    ID3D11DeviceContext_OMSetRenderTargets(
+        context, 1, &render_target, depth_target);
+
     if (FAILED(hr))
-        return 8;
+        return 7;
 
     ++g_present_count;
     return 0;
