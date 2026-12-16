@@ -76,6 +76,29 @@ XboxGuestKThread* CurrentGuestKThread() {
 }
 
 DWORD RunGuestSystemRoutine(GuestThreadContext* context) {
+    ULONG_PTR stackLow = 0, stackHigh = 0;
+    GetCurrentThreadStackLimits(&stackLow, &stackHigh);
+    std::uint32_t tlsDirectory = 0, tlsIndex = 0xFFFFFFFFu;
+    XboxKernelGetTlsRuntimeDiagnostic(&tlsDirectory, &tlsIndex);
+    const std::uintptr_t tlsSlotAddress = static_cast<std::uintptr_t>(
+        static_cast<std::intptr_t>(stackHigh) +
+        static_cast<std::intptr_t>(static_cast<std::int32_t>(tlsIndex)) *
+            static_cast<std::intptr_t>(sizeof(std::uint32_t)));
+    std::uint32_t tlsSlotValue = 0;
+    SIZE_T tlsSlotRead = 0;
+    const BOOL tlsSlotReadable = ReadProcessMemory(
+        GetCurrentProcess(), reinterpret_cast<const void*>(tlsSlotAddress),
+        &tlsSlotValue, sizeof(tlsSlotValue), &tlsSlotRead);
+    char tlsDiagnostic[256]{};
+    sprintf_s(tlsDiagnostic, sizeof(tlsDiagnostic),
+        "[XboxRuntime TLS] thread=%lu directory=0x%08X index=%u(0x%08X) "
+        "stackBase=%p slot=%p slotReadable=%u slotValue=0x%08X KTHREAD.TlsData=%p\n",
+        GetCurrentThreadId(), tlsDirectory, tlsIndex, tlsIndex,
+        reinterpret_cast<void*>(stackHigh),
+        reinterpret_cast<void*>(tlsSlotAddress),
+        tlsSlotReadable && tlsSlotRead == sizeof(tlsSlotValue) ? 1u : 0u,
+        tlsSlotValue, context->tlsData);
+    OutputDebugStringA(tlsDiagnostic);
     __try {
         if (context->systemRoutine)
             context->systemRoutine(context->startRoutine, context->startContext);
