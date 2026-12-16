@@ -126,8 +126,16 @@ int main() {
     XboxRefurbInfo32 refurb{};
     ok &= Check(K_ExReadWriteRefurbInfo(&refurb, sizeof(refurb), 0) == static_cast<XboxNvStatus>(0xC00000BBu),
                 "refurb metadata returns explicit STATUS_NOT_SUPPORTED");
-    ok &= Check(K_AvSetDisplayMode(nullptr, 0, 0, 0, 0, 0) == 0xC00000BBu,
-                "AV display-mode request returns explicit STATUS_NOT_SUPPORTED");
+    std::uint32_t encoderSettings = 0;
+    K_AvSendTVEncoderOption(nullptr, 6u, 0u, &encoderSettings);
+    ok &= Check(encoderSettings == 0x00400105u,
+                "AV encoder reports host VGA/NTSC-M/60Hz mode");
+    K_AvSendTVEncoderOption(nullptr, 9u, 1u, nullptr);
+    K_AvSendTVEncoderOption(nullptr, 11u, 5u, nullptr);
+    K_AvSendTVEncoderOption(nullptr, 14u, 0u, nullptr);
+    ok &= Check(K_AvSetDisplayMode(reinterpret_cast<void*>(0xFD000000u), 0u,
+                                   0xC0060601u, 0x12u, 2560u, 0x01000000u) == 0u,
+                "AV display-mode request is accepted by the host compatibility shim");
     std::uint8_t zeroWord[4]{};
     std::uint8_t carryVector[12] = {0xFF,0xFF,0xFF,0xFF, 1,0,0,0, 0xFF,0xFF,0xFF,0xFF};
     ok &= Check(XboxNvComputeChecksum(zeroWord, sizeof(zeroWord)) == 0xFFFFFFFFu,

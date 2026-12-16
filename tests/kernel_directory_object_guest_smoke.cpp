@@ -20,8 +20,13 @@ int main() {
     GuestObjectAttributes attributes{};
     attributes.ObjectName = &name;
 
+    HANDLE symbolicLink = reinterpret_cast<HANDLE>(1);
+    LONG status = K_NtOpenSymbolicLinkObject(&symbolicLink, 0, &attributes);
+    if (status != static_cast<LONG>(0xC0000034u) || symbolicLink != nullptr)
+        return 15;
+
     HANDLE directory = nullptr;
-    LONG status = K_NtCreateDirectoryObject(&directory, &attributes);
+    status = K_NtCreateDirectoryObject(&directory, &attributes);
     if (status != 0 || !directory) return 1;
     void* payload = nullptr;
     if (!XboxKernelAcquireObjectReference(directory,

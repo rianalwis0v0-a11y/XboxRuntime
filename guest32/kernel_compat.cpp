@@ -49,6 +49,7 @@ static HANDLE g_startupEvent=nullptr;
 static HANDLE g_guestExitEvent=nullptr;
 static void* g_stubPage=nullptr;
 static uint32_t g_stubCount=0;
+static uint32_t g_tlsArrayAccessPatchCount=0;
 static void* g_savedAv=nullptr;
 static std::array<std::array<uint8_t, 512>, 379> g_data{};
 static std::wstring g_titleDirectory;
@@ -188,6 +189,81 @@ extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t comm
 }
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
+// Xbox CRT code treats FS:[4] as the base of the TLS slot array. A Windows
+// x86 TEB instead keeps TlsAlloc/TlsSetValue slots inline at FS:[0xE10]
+// (TEB.TlsSlots). FS:[0x2C] is ThreadLocalStoragePointer for PE static TLS;
+// it is NOT the array used by TlsAlloc, so indexing it with a TlsAlloc index
+// dereferences unrelated memory. Rewrite the paired load into one indexed
+// FS-relative load from TEB.TlsSlots.
+bool PatchXboxTlsArrayAccesses() {
+    g_tlsArrayAccessPatchCount = 0;
+    if (!g_tls) return true;
+    if (!g_image || !InImage(g_base + 0x120u, sizeof(std::uint32_t)))
+        return false;
+    const std::uint32_t tableVa =
+        *reinterpret_cast<const std::uint32_t*>(g_image + 0x120u);
+    const std::uint64_t tableBytes = std::uint64_t(g_sectionCount) * 56u;
+    if (!tableVa || tableBytes > UINT32_MAX ||
+        !InImage(tableVa, static_cast<std::uint32_t>(tableBytes)))
+        return false;
+
+#pragma pack(push, 1)
+    struct TlsPatchSection {
+        std::uint32_t flags, virtualAddress, virtualSize, rawAddress, rawSize;
+        std::uint32_t nameAddress, refs, head, tail;
+        std::uint8_t digest[20];
+    };
+#pragma pack(pop)
+    static_assert(sizeof(TlsPatchSection) == 56, "XBE section header size");
+
+    // NXDK/Xbox CRT sequence observed in the failing XBE:
+    // MOV EAX, FS:[0x2C]; MOV EAX, [EAX + EDX*4].
+    // Windows FS:[0x2C] is the PE static-TLS vector, not the Xbox
+    // TlsAlloc-style slot array. Redirect the indexed lookup to the Windows
+    // TEB inline TLS slots at FS:[0xE10] using the same index in EDX.
+    // Keep the 9-byte footprint; the final NOP preserves instruction offsets.
+    constexpr std::uint8_t xboxTlsLoad[] = {
+        0x64u, 0xA1u, 0x2Cu, 0x00u, 0x00u, 0x00u,
+        0x8Bu, 0x04u, 0x90u
+    };
+    constexpr std::uint8_t windowsTlsLoad[] = {
+        0x64u, 0x8Bu, 0x04u, 0x95u, 0x10u, 0x0Eu, 0x00u, 0x00u, 0x90u
+    };
+
+    for (std::uint32_t sectionIndex = 0; sectionIndex < g_sectionCount; ++sectionIndex) {
+        TlsPatchSection section{};
+        std::memcpy(&section,
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(
+                tableVa + sectionIndex * sizeof(TlsPatchSection))),
+            sizeof(section));
+        if ((section.flags & 0x4u) == 0 || !section.rawSize) continue;
+        if (section.virtualAddress < g_base ||
+            !InImage(section.virtualAddress, section.virtualSize))
+            return false;
+        const std::uint32_t scanBytes =
+            (std::min)(section.rawSize, section.virtualSize);
+        if (scanBytes < sizeof(xboxTlsLoad)) continue;
+
+        auto* code = reinterpret_cast<std::uint8_t*>(
+            static_cast<std::uintptr_t>(section.virtualAddress));
+        bool sectionPatched = false;
+        for (std::uint32_t i = 0; i + sizeof(xboxTlsLoad) <= scanBytes; ++i) {
+            if (std::memcmp(code + i, xboxTlsLoad, sizeof(xboxTlsLoad)) != 0)
+                continue;
+            std::memcpy(code + i, windowsTlsLoad, sizeof(windowsTlsLoad));
+            ++g_tlsArrayAccessPatchCount;
+            sectionPatched = true;
+            i += static_cast<std::uint32_t>(sizeof(xboxTlsLoad) - 1u);
+        }
+        if (sectionPatched)
+            FlushInstructionCache(GetCurrentProcess(), code, scanBytes);
+    }
+    std::fprintf(stderr,
+        "[XboxRuntime TLS] translated %u Xbox FS:[0x2C]+index TLS loads to Windows TEB.TlsSlots\\n",
+        g_tlsArrayAccessPatchCount);
+    return true;
+}
+
 void* StubFor(uint32_t ordinal){
     if(!g_stubPage||g_stubCount>=kThunkMax)return nullptr;
     uint8_t* p=static_cast<uint8_t*>(g_stubPage)+g_stubCount*10;
@@ -2208,7 +2284,6 @@ extern "C" LONG __stdcall K_NtResumeThread(HANDLE thread, ULONG* previous) {
     return 0;
 }
 extern "C" void __stdcall K_Unsupported(uint32_t ordinal){char b[128];sprintf_s(b,"[XboxKernel] Unsupported import ordinal %u; aborting guest thread.\n",ordinal);OutputDebugStringA(b);ULONG_PTR parameter=ordinal;RaiseException(0xC000001D,EXCEPTION_NONCONTINUABLE,1,&parameter);}
-extern "C" void __stdcall K_AvSendTVEncoderOption(void*, uint32_t, uint32_t, uint32_t*) { K_Unsupported(2); }
 }
 extern "C" __declspec(naked) void KernelDispatch(){
     __asm {
@@ -2276,6 +2351,10 @@ extern "C" __declspec(naked) void KernelDispatch(){
         je nt_create_directory_object
         cmp eax, 201
         je nt_open_directory_object
+        cmp eax, 203
+        je nt_open_symbolic_link_object
+        cmp eax, 208
+        je nt_query_directory_object
         cmp eax, 246
         je ob_reference_object_by_handle
         cmp eax, 248
@@ -2892,6 +2971,8 @@ extern "C" __declspec(naked) void KernelDispatch(){
     io_set_completion: jmp K_IoSetIoCompletion
     nt_create_directory_object: jmp K_NtCreateDirectoryObject
     nt_open_directory_object: jmp K_NtOpenDirectoryObject
+    nt_open_symbolic_link_object: jmp K_NtOpenSymbolicLinkObject
+    nt_query_directory_object: jmp K_NtQueryDirectoryObject
     nt_create_io_completion: jmp K_NtCreateIoCompletion
     nt_query_io_completion: jmp K_NtQueryIoCompletion
     nt_remove_io_completion: jmp K_NtRemoveIoCompletion
@@ -3110,6 +3191,23 @@ extern "C" __declspec(naked) void KernelDispatch(){
     obf_reference_object: jmp K_ObfReferenceObject
     }
 }
+extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
+    std::uint32_t* indexAddress, std::uint32_t* indexValue,
+    std::uint32_t* patchedAccesses) {
+    if (indexAddress) *indexAddress = g_tls;
+    if (indexValue) {
+        *indexValue = 0xFFFFFFFFu;
+        if (g_tls && InImage(g_tls, 0x18u)) {
+            const auto* directory = reinterpret_cast<const std::uint32_t*>(
+                static_cast<std::uintptr_t>(g_tls));
+            if (InImage(directory[2], sizeof(std::uint32_t)))
+                *indexValue = *reinterpret_cast<const std::uint32_t*>(
+                    static_cast<std::uintptr_t>(directory[2]));
+        }
+    }
+    if (patchedAccesses) *patchedAccesses = g_tlsArrayAccessPatchCount;
+}
+
 bool XboxKernelInitializeEeprom(const wchar_t* path) {
     const bool ok = XboxNvInitialize(path);
     if (ok) OutputDebugStringW(L"[XboxEEPROM] Persistent 256-byte EEPROM loaded. A blank all-FF image is unprovisioned and cannot register with Insignia.\\n");
@@ -3140,6 +3238,8 @@ bool XboxKernelResolveImports(const XboxKernelState& image) {
     g_sectionCount = image.sectionCount;
     if (!g_image || !g_base || !g_size || !g_headerSize ||
         !InImage(g_entry) || g_sectionCount == 0 || g_sectionCount > 96)
+        return false;
+    if (!PatchXboxTlsArrayAccesses())
         return false;
 
     // The loader has already selected the correct retail/debug/Chihiro XOR
@@ -3294,6 +3394,7 @@ void XboxKernelShutdownTitle() {
 static void ReleaseGuestTls(DWORD& tlsIndex, void*& tlsBlock,
                               uint32_t* tlsIndexSlot) {
     if (tlsIndex != TLS_OUT_OF_INDEXES) {
+        XboxKernelClearGuestTlsTemplate(tlsIndex);
         TlsSetValue(tlsIndex, nullptr);
         if (tlsBlock) HeapFree(GetProcessHeap(), 0, tlsBlock);
         TlsFree(tlsIndex);
@@ -3380,6 +3481,14 @@ int GuestExceptionFilter(EXCEPTION_POINTERS* exception) {
 }
 }
 
+extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception) {
+    return GuestExceptionFilter(exception);
+}
+
+extern "C" void __cdecl XboxKernelSignalGuestExit() {
+    if (g_guestExitEvent) SetEvent(g_guestExitEvent);
+}
+
 void XboxKernelGetLastExceptionDiagnostic(std::uint32_t* code,
                                           std::uint32_t* instruction,
                                           std::uint32_t* accessType,
@@ -3459,6 +3568,13 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
 
         tlsIndex = TlsAlloc();
         if (tlsIndex == TLS_OUT_OF_INDEXES) return ERROR_NOT_ENOUGH_MEMORY;
+        // The translated guest access addresses the 64 inline TEB.TlsSlots.
+        // TlsAlloc indices in the expansion array require a separate path and
+        // must never be interpreted as an inline slot.
+        if (tlsIndex >= 64u) {
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         tlsBlock = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                              size_t(total ? total : 1));
         if (!tlsBlock) {
@@ -3474,6 +3590,11 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
             return error;
         }
         *tlsIndexSlot = tlsIndex;
+        if (!XboxKernelSetGuestTlsTemplate(tlsIndex, tlsBlock,
+                static_cast<SIZE_T>(total))) {
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
 
         for (; attachedCallbacks < callbackCount; ++attachedCallbacks) {
             const DWORD callbackStatus = InvokeGuestTlsCallback(

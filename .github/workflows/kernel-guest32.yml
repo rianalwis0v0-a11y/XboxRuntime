@@ -163,7 +163,7 @@ jobs:
           $required = @("ModuleStartWithMemory", "ModuleStop", "XboxNV2A_ReadRegister",
             "XboxNV2A_WriteRegister", "XboxNV2A_SubmitMethod", "XboxNV2A_Flush",
             "XboxNV2A_ReadVRAM", "XboxNV2A_WriteVRAM", "XboxNV2A_ReadRAMIN",
-            "XboxNV2A_WriteRAMIN")
+            "XboxNV2A_WriteRAMIN", "XboxNV2A_GetPresentationCount")
           $text = $exports -join "`n"
           foreach ($name in $required) {
             if ($text -notmatch [regex]::Escape($name)) { throw "NV2A export missing: $name" }
