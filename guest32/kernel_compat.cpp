@@ -188,6 +188,20 @@ extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t comm
 }
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
+extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
+    std::uint32_t* indexAddress, std::uint32_t* indexValue) {
+    if (indexAddress) *indexAddress = g_tls;
+    if (indexValue) {
+        *indexValue = 0xFFFFFFFFu;
+        if (g_tls && InImage(g_tls, 0x18u)) {
+            const auto* directory = reinterpret_cast<const std::uint32_t*>(
+                static_cast<std::uintptr_t>(g_tls));
+            if (InImage(directory[2], sizeof(std::uint32_t)))
+                *indexValue = *reinterpret_cast<const std::uint32_t*>(
+                    static_cast<std::uintptr_t>(directory[2]));
+        }
+    }
+}
 void* StubFor(uint32_t ordinal){
     if(!g_stubPage||g_stubCount>=kThunkMax)return nullptr;
     uint8_t* p=static_cast<uint8_t*>(g_stubPage)+g_stubCount*10;
