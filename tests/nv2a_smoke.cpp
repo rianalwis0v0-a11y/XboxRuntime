@@ -1014,16 +1014,41 @@ int main() {
         const int restoreAgpResolverResult = bindAgpTranslator(
             TranslateTestAgp, &agpView);
 
-        /* NVM_TILED (0x00010000) is not AGP and must never reach the GART
-         * callback. Until tile swizzling is implemented, reject it cleanly. */
+        /* NVM_TILED is a VRAM target, not AGP/GART. Its DMA base remains
+         * a bounded VRAM byte offset; PGRAPH applies the selected tiled
+         * surface layout when interpreting the resource. Exercise both the
+         * RAMHT/pushbuffer path and actual vertex/texture reads. */
+        constexpr uint32_t tiledBase = 0x2000u;
         const uint32_t tiledDmaObject[3] = {
-            0x00010002u, 0x00000FFFu, agpBase
+            0x00010002u, 0x00000FFFu, tiledBase
         };
         const int tiledObjectResult = writeRamin(
             0x100u, tiledDmaObject, sizeof(tiledDmaObject));
+        const int tiledStreamWrite = writeVram(
+            tiledBase, agpContextStream, sizeof(agpContextStream));
+        const int tiledVertexWrite = writeVram(
+            tiledBase + 0x300u, agpVertexData, sizeof(agpVertexData));
+        const int tiledTextureWrite = writeVram(
+            tiledBase + 0x500u, agpTextureData, sizeof(agpTextureData));
         DmaInfo tiledResolvedInfo{};
         const int tiledResolveResult = resolveDma(
             channel, dmaHandle, &tiledResolvedInfo);
+        uint32_t tiledGet = 0, tiledMethods = 0;
+        const int tiledPushResult = submitDmaPush(channel, dmaHandle, 0u,
+            sizeof(agpContextStream), &tiledGet, &tiledMethods);
+        float tiledFetchedVertices[6]{};
+        uint8_t tiledDecodedTexture[16]{};
+        uint32_t tiledTexturePitch = 0;
+        const int tiledVertexResult =
+            submit(0u, 0x1720u, 0x300u) == 0 &&
+            submit(0u, 0x1760u, (12u << 8) | (3u << 4) | 2u) == 0
+            ? readVertexArray(channel, 0u, 0u, 0u, 2u,
+                tiledFetchedVertices, sizeof(tiledFetchedVertices),
+                &vertexStride, &vertexElementBytes) : -1;
+        const int tiledTextureResult = decodeTextureFromDma(channel, 0u,
+            0x0184u, 0x500u, 0x1200u, 2u, 2u, 8u,
+            tiledDecodedTexture, sizeof(tiledDecodedTexture),
+            &tiledTexturePitch);
 
         /* DMA paging/access/coherency flags are not linear mappings. Until
          * their NV2A semantics are implemented, reject each mode explicitly. */
@@ -1068,7 +1093,17 @@ int main() {
             textureResult != 0 || agpTexturePitch != 8u ||
             agpDecodedTexture[0] != 1u || agpDecodedTexture[1] != 2u ||
             agpDecodedTexture[2] != 3u ||
-            tiledObjectResult != 0 || tiledResolveResult != 6 ||
+            tiledObjectResult != 0 || tiledStreamWrite != 0 ||
+            tiledVertexWrite != 0 || tiledTextureWrite != 0 ||
+            tiledResolveResult != 0 ||
+            tiledResolvedInfo.dma_target != 0x00010000u ||
+            tiledPushResult != 0 || tiledGet != sizeof(agpContextStream) ||
+            tiledMethods != 3u || tiledVertexResult != 0 ||
+            std::memcmp(agpVertexData, tiledFetchedVertices,
+                sizeof(agpVertexData)) != 0 ||
+            tiledTextureResult != 0 || tiledTexturePitch != 8u ||
+            tiledDecodedTexture[0] != 1u || tiledDecodedTexture[1] != 2u ||
+            tiledDecodedTexture[2] != 3u ||
             unsupportedDmaFlagResult != 0 ||
             restoreObject != 0 || restoreStream != 0 ||
             restoreGet != sizeof(restoreContexts) || restoreMethods != 3u ||
