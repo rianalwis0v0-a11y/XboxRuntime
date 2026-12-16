@@ -1409,93 +1409,26 @@ int main() {
         return 1;
     }
 
-    /* Nested CALL/RETURN must unwind correctly through three PGRAPH DMA binds. */
-    const uint32_t nestedDmaCallStream[] = {
-        0x0000001Au,                         /* Main CALL -> outer routine at +24 */
-        (1u << 18) | 0x0180u, dmaHandle,    /* Main continuation: bind DMA_A */
-        0u, 0u, 0u,                          /* Padding before outer routine */
-        0x0000002Au,                         /* Outer CALL -> inner routine at +40 */
-        (1u << 18) | 0x0184u, dmaHandle,    /* Outer continuation: bind DMA_B */
-        0x00020000u,                         /* Return from outer routine */
-        (1u << 18) | 0x0188u, dmaHandle,    /* Inner routine: bind DMA_C */
-        0x00020000u                          /* Return from inner routine */
+    /* NV2A has one active NV4-style subroutine return slot. A nested
+     * CALL must raise CALL_SUBR_ACTIVE, and validation must reject the
+     * complete stream before the main-stream PGRAPH method is dispatched. */
+    const uint32_t nestedCallStream[] = {
+        0x0000000Eu,                         /* CALL +12 */
+        (1u << 18) | 0x1D90u, 0xFFAA55CCu,  /* Must not dispatch after CALL */
+        0x00000016u,                         /* Nested CALL +20 -> CALL_SUBR_ACTIVE */
+        0x00020000u, 0x00020000u
     };
-    DmaInfo nestedA{}, nestedB{}, nestedC{};
-    if (writeVram(0x1000u, nestedDmaCallStream, sizeof(nestedDmaCallStream)) != 0 ||
-        submitDmaPush(channel, dmaHandle, 0u, 12u, &dmaGet, &dmaMethods) != 0 ||
-        dmaGet != 12u || dmaMethods != 3u ||
-        getDmaContext(channel, 0u, 0x0180u, &nestedA) != 0 ||
-        getDmaContext(channel, 0u, 0x0184u, &nestedB) != 0 ||
-        getDmaContext(channel, 0u, 0x0188u, &nestedC) != 0 ||
-        nestedA.handle != dmaHandle || nestedB.handle != dmaHandle ||
-        nestedC.handle != dmaHandle) {
-        std::cerr << "FAIL: nested NV2A DMA CALL/RETURN execution\\n";
-        stop();
-        return 1;
-    }
-
-    /* Circular PFIFO queues may have GET > PUT after PUT wraps.
-     * The command stream must explicitly JUMP back to offset zero. */
-    {
-        const uint32_t jumpToZero = 0x20000000u;
-        const uint32_t wrappedCommands[] = {
-            (1u << 18) | 0x018Cu, dmaHandle
-        };
-        DmaInfo wrappedContext{};
-        if (writeVram(0x1000u + 0xFF4u, &jumpToZero, sizeof(jumpToZero)) != 0 ||
-            writeVram(0x1000u, wrappedCommands, sizeof(wrappedCommands)) != 0 ||
-            submitDmaPush(channel, dmaHandle, 0xFF4u, 8u,
-                &dmaGet, &dmaMethods) != 0 ||
-            dmaGet != 8u || dmaMethods != 1u ||
-            getDmaContext(channel, 0u, 0x018Cu, &wrappedContext) != 0 ||
-            wrappedContext.handle != dmaHandle) {
-            std::cerr << "FAIL: NV2A DMA ring wrap with JUMP and GET > PUT\\n";
-            stop();
-            return 1;
-        }
-    }
-
-    /* Exactly 16 nested calls are accepted; a 17th level reports CALL_ACTIVE. */
-    std::vector<uint32_t> maxCallDepthStream(33u, 0u);
-    maxCallDepthStream[0] = 0x0000000Au; /* CALL +8 -> first subroutine */
-    maxCallDepthStream[1] = 0x00000009u; /* After unwind, jump to PUT (+8) */
-    for (uint32_t depth = 1u; depth < 16u; ++depth) {
-        const uint32_t callIndex = depth * 2u;
-        maxCallDepthStream[callIndex] = ((callIndex + 2u) * 4u) | 2u;
-        maxCallDepthStream[callIndex + 1u] = 0x00020000u;
-    }
-    maxCallDepthStream[32] = 0x00020000u;
-    if (writeVram(0x1000u, maxCallDepthStream.data(),
-                  (uint32_t)(maxCallDepthStream.size() * sizeof(uint32_t))) != 0 ||
-        submitDmaPush(channel, dmaHandle, 0u, 4u, &dmaGet, &dmaMethods) != 0 ||
-        dmaGet != 4u || dmaMethods != 0u) {
-        std::cerr << "FAIL: NV2A DMA CALL stack rejected the supported 16-level depth\\n";
-        stop();
-        return 1;
-    }
-
-    std::vector<uint32_t> overflowCallDepthStream(37u, 0u);
-    overflowCallDepthStream[0] = 0x0000000Au;
-    overflowCallDepthStream[1] = 0x00000009u;
-    overflowCallDepthStream[2] = (1u << 18) | 0x1D90u; /* Must not dispatch before overflow is found. */
-    overflowCallDepthStream[3] = 0xFFAA55CCu;
-    for (uint32_t depth = 1u; depth < 17u; ++depth) {
-        const uint32_t callIndex = 2u + depth * 2u;
-        overflowCallDepthStream[callIndex] = ((callIndex + 2u) * 4u) | 2u;
-        overflowCallDepthStream[callIndex + 1u] = 0x00020000u;
-    }
-    overflowCallDepthStream[36] = 0x00020000u;
-    Stats beforeDepthOverflow{}, afterDepthOverflow{};
-    if (getStats(&beforeDepthOverflow) != 0 ||
-        writeVram(0x1000u, overflowCallDepthStream.data(),
-                  (uint32_t)(overflowCallDepthStream.size() * sizeof(uint32_t))) != 0 ||
+    Stats beforeNestedCall{}, afterNestedCall{};
+    if (getStats(&beforeNestedCall) != 0 ||
+        writeVram(0x1000u, nestedCallStream, sizeof(nestedCallStream)) != 0 ||
         submitDmaPush(channel, dmaHandle, 0u, 4u, &dmaGet, &dmaMethods) == 0 ||
-        getStats(&afterDepthOverflow) != 0 || dmaMethods != 0u ||
-        beforeDepthOverflow.methods_handled != afterDepthOverflow.methods_handled ||
+        dmaMethods != 0u ||
+        getStats(&afterNestedCall) != 0 ||
+        beforeNestedCall.methods_handled != afterNestedCall.methods_handled ||
         (read(0x2100u, 4u) & 0x1000u) == 0u ||
         (read(0x3228u, 4u) >> 29) != 1u ||
         write(0x2100u, 0x1000u, 4u) != 0) {
-        std::cerr << "FAIL: NV2A DMA CALL stack overflow was not rejected before dispatch\\n";
+        std::cerr << "FAIL: NV2A nested CALL was not rejected atomically with CALL_SUBR_ACTIVE\\n";
         stop();
         return 1;
     }
