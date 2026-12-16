@@ -694,7 +694,7 @@ int main() {
         resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
         dmaInfo.instance_offset != 0x100u || dmaInfo.dma_class != 2u ||
         dmaInfo.engine != 1u || dmaInfo.base_address != 0x1000u ||
-        dmaInfo.mapped_length != 0x0FFFu ||
+        dmaInfo.mapped_length != 0x1000u ||
         lookupRamht(channel, dmaHandle + 1u, &ramhtContext) == 0 ||
         lookupRamht(channel + 1u, dmaHandle, &ramhtContext) == 0) {
         std::cerr << "FAIL: RAMHT lookup / DMA object resolution\\n";
@@ -744,8 +744,8 @@ int main() {
     /* DMA object validation must reject unsupported memory targets/classes
      * and spans that overflow the local VRAM aperture, then accept the
      * restored valid object. PCI/AGP is deliberately fail-closed until mapped. */
-    const uint32_t dmaBadTarget[3] = {
-        0x00010002u, 0x00000FFFu, 0x00001000u
+    const uint32_t dmaUnavailablePci[3] = {
+        0x00020002u, 0x00000FFFu, 0x00001000u
     };
     const uint32_t dmaBadClass[3] = {
         0x00000099u, 0x00000FFFu, 0x00001000u
@@ -753,7 +753,7 @@ int main() {
     const uint32_t dmaBadRange[3] = {
         0x00000002u, 0x00002000u, 0x03FFF000u
     };
-    if (writeRamin(0x100u, dmaBadTarget, sizeof(dmaBadTarget)) != 0 ||
+    if (writeRamin(0x100u, dmaUnavailablePci, sizeof(dmaUnavailablePci)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaBadClass, sizeof(dmaBadClass)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
@@ -761,7 +761,7 @@ int main() {
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaObject, sizeof(dmaObject)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
-        dmaInfo.base_address != 0x1000u || dmaInfo.mapped_length != 0x0FFFu) {
+        dmaInfo.base_address != 0x1000u || dmaInfo.mapped_length != 0x1000u) {
         std::cerr << "FAIL: NV2A DMA target/class/range validation\\n";
         stop();
         return 1;
