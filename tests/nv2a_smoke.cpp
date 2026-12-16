@@ -753,12 +753,19 @@ int main() {
     const uint32_t dmaBadRange[3] = {
         0x00000002u, 0x00002000u, 0x03FFF000u
     };
+    const uint32_t dmaLastByteValid[3] = {
+        0x00000002u, 0x00000FFFu, 0x03FFF000u
+    };
     if (writeRamin(0x100u, dmaUnavailablePci, sizeof(dmaUnavailablePci)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaBadClass, sizeof(dmaBadClass)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaBadRange, sizeof(dmaBadRange)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
+        writeRamin(0x100u, dmaLastByteValid, sizeof(dmaLastByteValid)) != 0 ||
+        resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
+        dmaInfo.base_address != 0x03FFF000u ||
+        dmaInfo.mapped_length != 0x1000u ||
         writeRamin(0x100u, dmaObject, sizeof(dmaObject)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
         dmaInfo.base_address != 0x1000u || dmaInfo.mapped_length != 0x1000u) {
