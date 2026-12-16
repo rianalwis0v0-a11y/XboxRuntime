@@ -2229,6 +2229,12 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     const uint32_t address = (frame & 0xFFFFF000u) | (flags & 0xFFF00000u);
     const uint32_t base = address & 0x07FFFFFFu;
 
+    /* The object also carries page-table, page-entry, access and mapping-
+     * coherency controls. This bridge has no NV2A PTE walker yet, so do not
+     * silently treat any of those modes as a linear byte span. */
+    if (flags & 0x0000F000u)
+        return 6;
+
     if (dma_class != 0x02u && dma_class != 0x03u && dma_class != 0x3Du)
         return 5;
     if (target == XBOX_NV2A_DMA_TARGET_LOCAL) {
