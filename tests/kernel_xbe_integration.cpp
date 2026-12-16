@@ -270,6 +270,30 @@ int wmain(int argc, wchar_t** argv) {
             guestWait, exitCode, tlsIndexCleared, exceptionInstruction,
             accessType, faultAddress);
 
+        if (exceptionInstruction != 0xFFFFFFFFu) {
+            std::uint8_t codeBytes[32]{};
+            SIZE_T codeRead = 0;
+            if (ReadProcessMemory(GetCurrentProcess(),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(exceptionInstruction)),
+                    codeBytes, sizeof(codeBytes), &codeRead) && codeRead) {
+                std::printf("Fault instruction bytes:");
+                for (SIZE_T i = 0; i < codeRead; ++i) std::printf(" %02X", codeBytes[i]);
+                std::printf("\\n");
+            }
+            std::uint32_t stackWords[12]{};
+            SIZE_T stackRead = 0;
+            if (esp != 0xFFFFFFFFu && ReadProcessMemory(GetCurrentProcess(),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(esp)),
+                    stackWords, sizeof(stackWords), &stackRead) && stackRead) {
+                std::printf("Fault stack:");
+                for (SIZE_T i = 0; i < stackRead / sizeof(std::uint32_t); ++i)
+                    std::printf(" %08X", stackWords[i]);
+                std::printf("\\n");
+            }
+            std::printf("Fault registers: EAX=%08X EBX=%08X ECX=%08X EDX=%08X ESI=%08X EDI=%08X EBP=%08X ESP=%08X\\n",
+                eax, ebx, ecx, edx, esi, edi, ebp, esp);
+        }
+
         /* The current guest backend has no graceful title-return path yet.
          * Stop the guest explicitly, but keep the XBE and GPU mappings alive
          * until diagnostics and VRAM readback have been collected. */
