@@ -92,10 +92,13 @@ static int dma_can_read(const XboxNV2A_DMA_INFO* dma)
     return dma && (dma->dma_class == 0x02u || dma->dma_class == 0x3Du);
 }
 
-/* Resolve a checked byte span from NV2A local VRAM, explicitly bound PCI
- * memory, or the host-supplied AGP/GART adapter. DMA target encodings are
- * defined by the NV2A object format; NVM_TILED is rejected until tile
- * address swizzling is implemented. */
+/* Resolve a checked byte span from NV2A local VRAM (linear or NVM_TILED),
+ * explicitly bound PCI memory, or the host-supplied AGP/GART adapter.
+ *
+ * NVM_TILED is still a VRAM address-space selection: the DMA object's base
+ * and limit remain byte offsets into the shared VRAM aperture. Tile-region
+ * layout is consumed by the relevant PGRAPH surface/texture path; it is not
+ * a second DMA base-address transform. */
 static int dma_get_span(const XboxNV2A_DMA_INFO* dma, uint32_t offset,
                         uint32_t length, const uint8_t** output)
 {
@@ -106,7 +109,8 @@ static int dma_get_span(const XboxNV2A_DMA_INFO* dma, uint32_t offset,
         return 0;
 
     const uint64_t address = (uint64_t)dma->base_address + offset;
-    if (dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL) {
+    if (dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL ||
+        dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
         if (!g_vram || address > XBOX_VRAM_SIZE ||
             length > (uint64_t)XBOX_VRAM_SIZE - address)
             return 0;
@@ -2237,7 +2241,11 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
 
     if (dma_class != 0x02u && dma_class != 0x03u && dma_class != 0x3Du)
         return 5;
-    if (target == XBOX_NV2A_DMA_TARGET_LOCAL) {
+    if (target == XBOX_NV2A_DMA_TARGET_LOCAL ||
+        target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
+        /* Both NVM and NVM_TILED address the same 64 MiB physical VRAM
+         * aperture. Tiled layout is selected by PGRAPH surface/texture
+         * state and PFB tile regions, not by changing the DMA byte base. */
         if (base >= XBOX_VRAM_SIZE || limit > XBOX_VRAM_SIZE - base)
             return 7;
     } else if (target == XBOX_NV2A_DMA_TARGET_PCI) {
@@ -2258,8 +2266,6 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
              base - g_guest_physical_base > g_guest_physical_length ||
              limit > g_guest_physical_length - (base - g_guest_physical_base)))
             return 7;
-    } else if (target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
-        return 6; /* Valid target encoding, tiled address swizzle not implemented. */
     } else {
         return 6; /* Unknown DMA target encoding. */
     }
