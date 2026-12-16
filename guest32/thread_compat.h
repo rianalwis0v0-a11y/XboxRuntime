@@ -58,5 +58,7 @@ extern "C" LONG NTAPI K_PsCreateSystemThread(
     BOOLEAN DebuggerThread);
 
 void XboxKernelInitializeCurrentThread();
+bool XboxKernelSetGuestTlsTemplate(DWORD tlsIndex, const void* data, SIZE_T size);
+void XboxKernelClearGuestTlsTemplate(DWORD tlsIndex);
 HANDLE XboxKernelResolveThreadHandle(HANDLE thread);
 void XboxKernelForgetThreadHandle(HANDLE thread);
