@@ -38,6 +38,8 @@ using XboxGuestSystemRoutine = VOID (NTAPI *)(XboxGuestStartRoutine, PVOID);
 extern "C" XboxGuestKThread* NTAPI K_KeGetCurrentThread();
 extern "C" int __cdecl XboxKernelHandleGuestException(EXCEPTION_POINTERS* exception);
 extern "C" void __cdecl XboxKernelSignalGuestExit();
+extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
+    std::uint32_t* indexAddress, std::uint32_t* indexValue);
 
 extern "C" LONG NTAPI K_PsCreateSystemThreadEx(
     PHANDLE ThreadHandle,
