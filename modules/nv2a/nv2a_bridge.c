@@ -2232,7 +2232,7 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     /* The object also carries page-table, page-entry, access and mapping-
      * coherency controls. This bridge has no NV2A PTE walker yet, so do not
      * silently treat any of those modes as a linear byte span. */
-    if (flags & 0x0000F000u)
+    if (flags & XBOX_NV2A_DMA_UNSUPPORTED_FLAGS)
         return 6;
 
     if (dma_class != 0x02u && dma_class != 0x03u && dma_class != 0x3Du)
