@@ -486,9 +486,17 @@ non-normal arrays) before the normal unpacker expands it to three floats.
 The NV2A HLSL smoke test exercises real microcode rather than only a terminated empty/NOP slot. It verifies an input-register MOV (v0 to oPos), a two-source input ADD (v5 + v5 to oPos), and a constant-register MOV (c[17] to oPos). It checks parsed input-register metadata and the expected emitted HLSL, then compiles each generated shader with the Direct3D HLSL compiler targeting shader model 5.0. This proves those three translation cases produce valid GPU shader bytecode; it does not claim complete instruction-set coverage or a physical-GPU draw test. Runtime vertex instructions remain translated to D3D11 HLSL and execute in the D3D11 shader pipeline; CPU-side work in the NV2A bridge is register/constant and vertex-attribute staging, not a CPU vertex-shader interpreter.
 
 
-## Bounded nested DMA CALL/RETURN
+## NV2A NV4-style DMA CALL/RETURN semantics
 
-The NV4-style DMA pusher now maintains a 16-entry return-address stack instead of a single saved return address. Nested helper routines unwind in LIFO order. The validation pass and dispatch pass use the same bounded stack logic, so excessive nesting is rejected before any PGRAPH methods are dispatched. The smoke test covers a two-level nested routine that binds three DMA contexts, the maximum supported depth of 16, rejection of depth 17 with the PFIFO CALL_ACTIVE error, invalid call targets, and RETURN without an active call. This remains a bounded software pusher; it does not add DMA ring wraparound, nested-depth beyond 16, PCI/AGP DMA or full PFIFO scheduling.
+The NV2A follows the NV1A+ NV4-style pusher model with a single active
+subroutine return slot, not a nested return stack. A CALL saves the current
+GET and marks the subroutine slot active; a second CALL before RETURN raises
+`CALL_SUBR_ACTIVE`. RETURN without an active CALL raises
+`RET_SUBR_INACTIVE`. The parser's validation pass and dispatch pass share these
+rules, so a nested CALL is rejected before any PGRAPH methods from that
+pushbuffer are dispatched. The smoke test covers a valid single CALL/RETURN,
+nested-CALL rejection and interrupt/error-state reporting, invalid CALL
+targets, and RETURN without an active CALL.
 
 
 ## Correct NV2A vertex microcode decoding
