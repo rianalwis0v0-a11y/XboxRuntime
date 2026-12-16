@@ -1023,6 +1023,28 @@ int main() {
         DmaInfo tiledResolvedInfo{};
         const int tiledResolveResult = resolveDma(
             channel, dmaHandle, &tiledResolvedInfo);
+
+        /* DMA paging/access/coherency flags are not linear mappings. Until
+         * their NV2A semantics are implemented, reject each mode explicitly. */
+        const uint32_t unsupportedDmaFlags[] = {
+            0x00001000u, 0x00002000u, 0x00004000u, 0x00008000u
+        };
+        int unsupportedDmaFlagResult = 0;
+        for (uint32_t dmaFlag : unsupportedDmaFlags) {
+            const uint32_t flaggedDmaObject[3] = {
+                0x00000002u | dmaFlag, 0x00000FFFu, 0u
+            };
+            if (writeRamin(0x100u, flaggedDmaObject,
+                           sizeof(flaggedDmaObject)) != 0) {
+                unsupportedDmaFlagResult = -1;
+                break;
+            }
+            DmaInfo flaggedInfo{};
+            if (resolveDma(channel, dmaHandle, &flaggedInfo) != 6) {
+                unsupportedDmaFlagResult = 1;
+                break;
+            }
+        }
         const int restoreObject = writeRamin(0x100u, dmaObject, sizeof(dmaObject));
         const uint32_t restoreContexts[] = {
             (1u << 18) | 0x019Cu, dmaHandle,
@@ -1045,6 +1067,7 @@ int main() {
             agpDecodedTexture[0] != 1u || agpDecodedTexture[1] != 2u ||
             agpDecodedTexture[2] != 3u ||
             tiledObjectResult != 0 || tiledResolveResult != 6 ||
+            unsupportedDmaFlagResult != 0 ||
             restoreObject != 0 || restoreStream != 0 ||
             restoreGet != sizeof(restoreContexts) || restoreMethods != 3u ||
             unbindResult != 0) {
@@ -1058,6 +1081,7 @@ int main() {
                       << " vertex=" << vertexResult << " texture=" << textureResult
                       << " pitch=" << agpTexturePitch
                       << " tiled=" << tiledObjectResult << "/" << tiledResolveResult
+                      << " pagingFlags=" << unsupportedDmaFlagResult
                       << " restore=" << restoreObject << "/" << restoreStream
                       << " unbind=" << unbindResult << "\\n";
             stop();
