@@ -441,6 +441,39 @@ int main() {
             block[0]!=0 || block[1]!=255 || block[2]!=0 || block[3]!=255) {
             std::cerr << "FAIL: DXT3/DXT5 texture decode\\n"; return 1;
         }
+
+        /* A 5x5 DXT1 image spans four 4x4 blocks. The 24-byte source pitch
+         * includes eight bytes of row padding; edge texels must be clipped
+         * without reading padding as a block or writing past the output. */
+        const uint8_t dxt1PaddedBlocks[48] = {
+            0x00,0xF8,0x00,0xF8,0,0,0,0, /* top-left red */
+            0xE0,0x07,0xE0,0x07,0,0,0,0, /* top-right green */
+            0xA5,0xA5,0xA5,0xA5,0xA5,0xA5,0xA5,0xA5, /* row padding */
+            0x1F,0x00,0x1F,0x00,0,0,0,0, /* bottom-left blue */
+            0xFF,0xFF,0xFF,0xFF,0,0,0,0  /* bottom-right white */
+        };
+        uint8_t clippedDxtOutput[104];
+        std::memset(clippedDxtOutput, 0xCD, sizeof(clippedDxtOutput));
+        uint32_t clippedPitch = 0;
+        if (decodeTexture(0x0C00u,5,5,24u,dxt1PaddedBlocks,
+                sizeof(dxt1PaddedBlocks),clippedDxtOutput,100u,&clippedPitch)!=0 ||
+            clippedPitch != 20u ||
+            clippedDxtOutput[0] != 0xFFu || clippedDxtOutput[1] != 0u ||
+            clippedDxtOutput[2] != 0u || clippedDxtOutput[3] != 0xFFu ||
+            clippedDxtOutput[16] != 0u || clippedDxtOutput[17] != 0xFFu ||
+            clippedDxtOutput[18] != 0u || clippedDxtOutput[19] != 0xFFu ||
+            clippedDxtOutput[80] != 0u || clippedDxtOutput[81] != 0u ||
+            clippedDxtOutput[82] != 0xFFu || clippedDxtOutput[83] != 0xFFu ||
+            clippedDxtOutput[96] != 0xFFu || clippedDxtOutput[97] != 0xFFu ||
+            clippedDxtOutput[98] != 0xFFu || clippedDxtOutput[99] != 0xFFu ||
+            clippedDxtOutput[100] != 0xCDu ||
+            decodeTexture(0x0C00u,5,5,8u,dxt1PaddedBlocks,
+                sizeof(dxt1PaddedBlocks),clippedDxtOutput,100u,&clippedPitch)==0 ||
+            decodeTexture(0x0C00u,5,5,24u,dxt1PaddedBlocks,
+                sizeof(dxt1PaddedBlocks)-1u,clippedDxtOutput,100u,&clippedPitch)==0) {
+            std::cerr << "FAIL: padded DXT1 block rows / partial-edge clipping\\n";
+            return 1;
+        }
         if (decodeTexture(0x0600u,2,1,0,argb,sizeof(argb),rgba,4,&pitch)==0 ||
             decodeTexture(0x0600u,2,1,0,argb,4,rgba,sizeof(rgba),&pitch)==0 ||
             decodeTexture(0x9900u,2,1,0,argb,sizeof(argb),rgba,sizeof(rgba),&pitch)==0) {
