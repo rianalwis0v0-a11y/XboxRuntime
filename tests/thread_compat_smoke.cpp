@@ -20,6 +20,17 @@ extern "C" void __cdecl XboxKernelSignalGuestExit() {
     InterlockedIncrement(&g_exitSignals);
 }
 
+// This isolated thread test does not link kernel_compat.cpp. The real guest
+// runtime supplies the diagnostic implementation; this test only needs a
+// deterministic empty snapshot so it can exercise thread startup/SEH routing.
+extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
+    std::uint32_t* indexAddress, std::uint32_t* indexValue,
+    std::uint32_t* patchedAccesses) {
+    if (indexAddress) *indexAddress = 0;
+    if (indexValue) *indexValue = 0xFFFFFFFFu;
+    if (patchedAccesses) *patchedAccesses = 0;
+}
+
 static VOID NTAPI ProbeFaultStart(PVOID) {
     ULONG_PTR information[2] = { 1u, 0xDEADBEEFu };
     RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, information);
