@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <intrin.h>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -77,28 +78,31 @@ XboxGuestKThread* CurrentGuestKThread() {
 }
 
 DWORD RunGuestSystemRoutine(GuestThreadContext* context) {
-    ULONG_PTR stackLow = 0, stackHigh = 0;
-    GetCurrentThreadStackLimits(&stackLow, &stackHigh);
     std::uint32_t tlsDirectory = 0, tlsIndex = 0xFFFFFFFFu;
-    XboxKernelGetTlsRuntimeDiagnostic(&tlsDirectory, &tlsIndex);
-    const std::uintptr_t tlsSlotAddress = static_cast<std::uintptr_t>(
-        static_cast<std::intptr_t>(stackHigh) +
-        static_cast<std::intptr_t>(static_cast<std::int32_t>(tlsIndex)) *
-            static_cast<std::intptr_t>(sizeof(std::uint32_t)));
+    std::uint32_t patchedTlsAccesses = 0;
+    XboxKernelGetTlsRuntimeDiagnostic(
+        &tlsDirectory, &tlsIndex, &patchedTlsAccesses);
+    const std::uintptr_t tlsArrayAddress =
+        static_cast<std::uintptr_t>(__readfsdword(0x2Cu));
+    const std::uintptr_t tlsSlotAddress = tlsArrayAddress +
+        static_cast<std::uintptr_t>(tlsIndex) * sizeof(std::uint32_t);
     std::uint32_t tlsSlotValue = 0;
     SIZE_T tlsSlotRead = 0;
-    const BOOL tlsSlotReadable = ReadProcessMemory(
-        GetCurrentProcess(), reinterpret_cast<const void*>(tlsSlotAddress),
-        &tlsSlotValue, sizeof(tlsSlotValue), &tlsSlotRead);
+    const BOOL tlsSlotReadable = tlsIndex != 0xFFFFFFFFu && tlsArrayAddress &&
+        ReadProcessMemory(GetCurrentProcess(),
+            reinterpret_cast<const void*>(tlsSlotAddress),
+            &tlsSlotValue, sizeof(tlsSlotValue), &tlsSlotRead);
     char tlsDiagnostic[256]{};
     sprintf_s(tlsDiagnostic, sizeof(tlsDiagnostic),
         "[XboxRuntime TLS] thread=%lu directory=0x%08X index=%u(0x%08X) "
-        "stackBase=%p slot=%p slotReadable=%u slotValue=0x%08X KTHREAD.TlsData=%p\n",
+        "FS:2C=%p slot=%p slotReadable=%u slotValue=%p patchedAccesses=%u "
+        "KTHREAD.TlsData=%p\\n",
         GetCurrentThreadId(), tlsDirectory, tlsIndex, tlsIndex,
-        reinterpret_cast<void*>(stackHigh),
+        reinterpret_cast<void*>(tlsArrayAddress),
         reinterpret_cast<void*>(tlsSlotAddress),
         tlsSlotReadable && tlsSlotRead == sizeof(tlsSlotValue) ? 1u : 0u,
-        tlsSlotValue, context->tlsData);
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(tlsSlotValue)),
+        patchedTlsAccesses, context->tlsData);
     std::fprintf(stderr, "%s", tlsDiagnostic);
     __try {
         if (context->systemRoutine)
