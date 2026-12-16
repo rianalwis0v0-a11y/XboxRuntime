@@ -49,6 +49,7 @@ static HANDLE g_startupEvent=nullptr;
 static HANDLE g_guestExitEvent=nullptr;
 static void* g_stubPage=nullptr;
 static uint32_t g_stubCount=0;
+static uint32_t g_tlsArrayAccessPatchCount=0;
 static void* g_savedAv=nullptr;
 static std::array<std::array<uint8_t, 512>, 379> g_data{};
 static std::wstring g_titleDirectory;
@@ -189,7 +190,8 @@ extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t comm
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
 extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
-    std::uint32_t* indexAddress, std::uint32_t* indexValue) {
+    std::uint32_t* indexAddress, std::uint32_t* indexValue,
+    std::uint32_t* patchedAccesses) {
     if (indexAddress) *indexAddress = g_tls;
     if (indexValue) {
         *indexValue = 0xFFFFFFFFu;
@@ -201,7 +203,84 @@ extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
                     static_cast<std::uintptr_t>(directory[2]));
         }
     }
+    if (patchedAccesses) *patchedAccesses = g_tlsArrayAccessPatchCount;
 }
+
+// XDK/Xbox CRTs use FS:[4] as the TLS-array pointer (__tls_array = 4).
+// The guest executes inside a Windows x86 TEB, where the same pointer lives
+// at FS:[0x2C]. Patch only validated absolute FS:[4] reads in executable
+// XBE sections; the XBE TLS index and per-thread TlsSetValue storage remain
+// unchanged and are therefore backed by the native Windows TLS array.
+bool PatchXboxTlsArrayAccesses() {
+    g_tlsArrayAccessPatchCount = 0;
+    if (!g_tls) return true;
+    if (!g_image || !InImage(g_base + 0x120u, sizeof(std::uint32_t)))
+        return false;
+    const std::uint32_t tableVa =
+        *reinterpret_cast<const std::uint32_t*>(g_image + 0x120u);
+    const std::uint64_t tableBytes = std::uint64_t(g_sectionCount) * 56u;
+    if (!tableVa || tableBytes > UINT32_MAX ||
+        !InImage(tableVa, static_cast<std::uint32_t>(tableBytes)))
+        return false;
+
+#pragma pack(push, 1)
+    struct TlsPatchSection {
+        std::uint32_t flags, virtualAddress, virtualSize, rawAddress, rawSize;
+        std::uint32_t nameAddress, refs, head, tail;
+        std::uint8_t digest[20];
+    };
+#pragma pack(pop)
+    static_assert(sizeof(TlsPatchSection) == 56, "XBE section header size");
+
+    for (std::uint32_t sectionIndex = 0; sectionIndex < g_sectionCount; ++sectionIndex) {
+        TlsPatchSection section{};
+        std::memcpy(&section,
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(
+                tableVa + sectionIndex * sizeof(TlsPatchSection))),
+            sizeof(section));
+        if ((section.flags & 0x4u) == 0 || !section.rawSize) continue;
+        if (section.virtualAddress < g_base ||
+            section.rawSize > section.virtualSize ||
+            !InImage(section.virtualAddress, section.rawSize))
+            return false;
+
+        auto* code = reinterpret_cast<std::uint8_t*>(
+            static_cast<std::uintptr_t>(section.virtualAddress));
+        for (std::uint32_t i = 0; i + 6u <= section.rawSize; ++i) {
+            std::size_t displacementOffset = 0;
+            if (code[i] == 0x64u && code[i + 1u] == 0xA1u) {
+                // MOV EAX, FS:[disp32]
+                displacementOffset = i + 2u;
+            } else if (code[i] == 0x64u && code[i + 1u] == 0x8Bu) {
+                const std::uint8_t modrm = code[i + 2u];
+                if ((modrm & 0xC7u) == 0x05u) {
+                    // MOV r32, FS:[disp32]
+                    displacementOffset = i + 3u;
+                } else if ((modrm & 0xC7u) == 0x04u && i + 8u <= section.rawSize &&
+                           (code[i + 3u] & 0x07u) == 0x05u) {
+                    // MOV r32, FS:[disp32 + index*scale] (no base register).
+                    displacementOffset = i + 4u;
+                }
+            }
+            if (!displacementOffset || displacementOffset + 4u > section.rawSize)
+                continue;
+            std::uint32_t displacement = 0;
+            std::memcpy(&displacement, code + displacementOffset, sizeof(displacement));
+            if (displacement != 4u) continue;
+            const std::uint32_t windowsTebTlsArrayOffset = 0x2Cu;
+            std::memcpy(code + displacementOffset, &windowsTebTlsArrayOffset,
+                        sizeof(windowsTebTlsArrayOffset));
+            ++g_tlsArrayAccessPatchCount;
+        }
+        if (g_tlsArrayAccessPatchCount)
+            FlushInstructionCache(GetCurrentProcess(), code, section.rawSize);
+    }
+    std::fprintf(stderr,
+        "[XboxRuntime TLS] translated %u executable FS:[4] TLS-array reads to FS:[0x2C]\\n",
+        g_tlsArrayAccessPatchCount);
+    return true;
+}
+
 void* StubFor(uint32_t ordinal){
     if(!g_stubPage||g_stubCount>=kThunkMax)return nullptr;
     uint8_t* p=static_cast<uint8_t*>(g_stubPage)+g_stubCount*10;
@@ -3159,6 +3238,8 @@ bool XboxKernelResolveImports(const XboxKernelState& image) {
     g_sectionCount = image.sectionCount;
     if (!g_image || !g_base || !g_size || !g_headerSize ||
         !InImage(g_entry) || g_sectionCount == 0 || g_sectionCount > 96)
+        return false;
+    if (!PatchXboxTlsArrayAccesses())
         return false;
 
     // The loader has already selected the correct retail/debug/Chihiro XOR
