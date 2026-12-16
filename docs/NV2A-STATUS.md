@@ -40,6 +40,10 @@ The pusher supports explicit JUMP-based wrap within a mapped DMA object. This
 does not imply a complete hardware PFIFO ring scheduler or channel-switching
 implementation.
 
+## Guest-thread TLS integration blocker
+
+The real-loader GPU-only XBE integration exposed a guest-thread startup fault before any NV2A MMIO activity. The host TLS index was initialized only on the loader lifecycle thread; NXDK starts title code on a separate native thread. The guest thread backend now installs a per-thread copy of the XBE static TLS template before entering title code and clears that slot on exit. This is a guest execution prerequisite for the GPU integration test, not evidence that DMA/PFIFO/PGRAPH rendering is complete. The fix is awaiting fresh CI validation.
+
 ## Validation
 
 The Windows NV2A translation regression suite includes provider ABI tests,
