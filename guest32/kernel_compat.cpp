@@ -189,23 +189,6 @@ extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t comm
 }
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
-extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
-    std::uint32_t* indexAddress, std::uint32_t* indexValue,
-    std::uint32_t* patchedAccesses) {
-    if (indexAddress) *indexAddress = g_tls;
-    if (indexValue) {
-        *indexValue = 0xFFFFFFFFu;
-        if (g_tls && InImage(g_tls, 0x18u)) {
-            const auto* directory = reinterpret_cast<const std::uint32_t*>(
-                static_cast<std::uintptr_t>(g_tls));
-            if (InImage(directory[2], sizeof(std::uint32_t)))
-                *indexValue = *reinterpret_cast<const std::uint32_t*>(
-                    static_cast<std::uintptr_t>(directory[2]));
-        }
-    }
-    if (patchedAccesses) *patchedAccesses = g_tlsArrayAccessPatchCount;
-}
-
 // XDK/Xbox CRTs use FS:[4] as the TLS-array pointer (__tls_array = 4).
 // The guest executes inside a Windows x86 TEB, where the same pointer lives
 // at FS:[0x2C]. Patch only validated absolute FS:[4] reads in executable
@@ -3208,6 +3191,23 @@ extern "C" __declspec(naked) void KernelDispatch(){
     obf_reference_object: jmp K_ObfReferenceObject
     }
 }
+extern "C" void __cdecl XboxKernelGetTlsRuntimeDiagnostic(
+    std::uint32_t* indexAddress, std::uint32_t* indexValue,
+    std::uint32_t* patchedAccesses) {
+    if (indexAddress) *indexAddress = g_tls;
+    if (indexValue) {
+        *indexValue = 0xFFFFFFFFu;
+        if (g_tls && InImage(g_tls, 0x18u)) {
+            const auto* directory = reinterpret_cast<const std::uint32_t*>(
+                static_cast<std::uintptr_t>(g_tls));
+            if (InImage(directory[2], sizeof(std::uint32_t)))
+                *indexValue = *reinterpret_cast<const std::uint32_t*>(
+                    static_cast<std::uintptr_t>(directory[2]));
+        }
+    }
+    if (patchedAccesses) *patchedAccesses = g_tlsArrayAccessPatchCount;
+}
+
 bool XboxKernelInitializeEeprom(const wchar_t* path) {
     const bool ok = XboxNvInitialize(path);
     if (ok) OutputDebugStringW(L"[XboxEEPROM] Persistent 256-byte EEPROM loaded. A blank all-FF image is unprovisioned and cannot register with Insignia.\\n");
