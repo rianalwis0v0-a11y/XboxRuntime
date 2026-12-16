@@ -189,11 +189,12 @@ extern "C" uint32_t __stdcall K_HalWriteSMBusValue(uint8_t address, uint8_t comm
 }
 
 bool InImage(uint32_t va,uint32_t n=4){return va>=g_base&&uint64_t(va)+n<=uint64_t(g_base)+g_size;}
-// XDK/Xbox CRTs use FS:[4] as the TLS-array pointer (__tls_array = 4).
-// The guest executes inside a Windows x86 TEB, where the same pointer lives
-// at FS:[0x2C]. Patch only validated absolute FS:[4] reads in executable
-// XBE sections; the XBE TLS index and per-thread TlsSetValue storage remain
-// unchanged and are therefore backed by the native Windows TLS array.
+// Xbox CRT code treats FS:[4] as the base of the TLS slot array. A Windows
+// x86 TEB instead keeps TlsAlloc/TlsSetValue slots inline at FS:[0xE10]
+// (TEB.TlsSlots). FS:[0x2C] is ThreadLocalStoragePointer for PE static TLS;
+// it is NOT the array used by TlsAlloc, so indexing it with a TlsAlloc index
+// dereferences unrelated memory. Rewrite the paired load into one indexed
+// FS-relative load from TEB.TlsSlots.
 bool PatchXboxTlsArrayAccesses() {
     g_tlsArrayAccessPatchCount = 0;
     if (!g_tls) return true;
@@ -215,6 +216,18 @@ bool PatchXboxTlsArrayAccesses() {
 #pragma pack(pop)
     static_assert(sizeof(TlsPatchSection) == 56, "XBE section header size");
 
+    // MOV EAX, FS:[4]; MOV EAX, [EAX + EDX*4]
+    // becomes MOV EAX, FS:[EDX*4 + 0xE10]; NOP.
+    // The replacement is shorter by one byte and preserves all following
+    // instruction boundaries.
+    constexpr std::uint8_t xboxTlsLoad[] = {
+        0x64u, 0xA1u, 0x04u, 0x00u, 0x00u, 0x00u,
+        0x8Bu, 0x04u, 0x90u
+    };
+    constexpr std::uint8_t windowsTlsLoad[] = {
+        0x64u, 0x8Bu, 0x04u, 0x95u, 0x10u, 0x0Eu, 0x00u, 0x00u, 0x90u
+    };
+
     for (std::uint32_t sectionIndex = 0; sectionIndex < g_sectionCount; ++sectionIndex) {
         TlsPatchSection section{};
         std::memcpy(&section,
@@ -227,41 +240,24 @@ bool PatchXboxTlsArrayAccesses() {
             return false;
         const std::uint32_t scanBytes =
             (std::min)(section.rawSize, section.virtualSize);
-        if (!scanBytes) continue;
+        if (scanBytes < sizeof(xboxTlsLoad)) continue;
 
         auto* code = reinterpret_cast<std::uint8_t*>(
             static_cast<std::uintptr_t>(section.virtualAddress));
-        for (std::uint32_t i = 0; i + 6u <= scanBytes; ++i) {
-            std::size_t displacementOffset = 0;
-            if (code[i] == 0x64u && code[i + 1u] == 0xA1u) {
-                // MOV EAX, FS:[disp32]
-                displacementOffset = i + 2u;
-            } else if (code[i] == 0x64u && code[i + 1u] == 0x8Bu) {
-                const std::uint8_t modrm = code[i + 2u];
-                if ((modrm & 0xC7u) == 0x05u) {
-                    // MOV r32, FS:[disp32]
-                    displacementOffset = i + 3u;
-                } else if ((modrm & 0xC7u) == 0x04u && i + 8u <= scanBytes &&
-                           (code[i + 3u] & 0x07u) == 0x05u) {
-                    // MOV r32, FS:[disp32 + index*scale] (no base register).
-                    displacementOffset = i + 4u;
-                }
-            }
-            if (!displacementOffset || displacementOffset + 4u > scanBytes)
+        bool sectionPatched = false;
+        for (std::uint32_t i = 0; i + sizeof(xboxTlsLoad) <= scanBytes; ++i) {
+            if (std::memcmp(code + i, xboxTlsLoad, sizeof(xboxTlsLoad)) != 0)
                 continue;
-            std::uint32_t displacement = 0;
-            std::memcpy(&displacement, code + displacementOffset, sizeof(displacement));
-            if (displacement != 4u) continue;
-            const std::uint32_t windowsTebTlsArrayOffset = 0x2Cu;
-            std::memcpy(code + displacementOffset, &windowsTebTlsArrayOffset,
-                        sizeof(windowsTebTlsArrayOffset));
+            std::memcpy(code + i, windowsTlsLoad, sizeof(windowsTlsLoad));
             ++g_tlsArrayAccessPatchCount;
+            sectionPatched = true;
+            i += static_cast<std::uint32_t>(sizeof(xboxTlsLoad) - 1u);
         }
-        if (g_tlsArrayAccessPatchCount)
+        if (sectionPatched)
             FlushInstructionCache(GetCurrentProcess(), code, scanBytes);
     }
     std::fprintf(stderr,
-        "[XboxRuntime TLS] translated %u executable FS:[4] TLS-array reads to FS:[0x2C]\\n",
+        "[XboxRuntime TLS] translated %u Xbox FS:[4]+index TLS loads to Windows TEB.TlsSlots\\n",
         g_tlsArrayAccessPatchCount);
     return true;
 }
@@ -3570,6 +3566,13 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
 
         tlsIndex = TlsAlloc();
         if (tlsIndex == TLS_OUT_OF_INDEXES) return ERROR_NOT_ENOUGH_MEMORY;
+        // The translated guest access addresses the 64 inline TEB.TlsSlots.
+        // TlsAlloc indices in the expansion array require a separate path and
+        // must never be interpreted as an inline slot.
+        if (tlsIndex >= 64u) {
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         tlsBlock = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                              size_t(total ? total : 1));
         if (!tlsBlock) {
