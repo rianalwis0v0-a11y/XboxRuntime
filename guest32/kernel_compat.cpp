@@ -223,13 +223,15 @@ bool PatchXboxTlsArrayAccesses() {
             sizeof(section));
         if ((section.flags & 0x4u) == 0 || !section.rawSize) continue;
         if (section.virtualAddress < g_base ||
-            section.rawSize > section.virtualSize ||
-            !InImage(section.virtualAddress, section.rawSize))
+            !InImage(section.virtualAddress, section.virtualSize))
             return false;
+        const std::uint32_t scanBytes =
+            (std::min)(section.rawSize, section.virtualSize);
+        if (!scanBytes) continue;
 
         auto* code = reinterpret_cast<std::uint8_t*>(
             static_cast<std::uintptr_t>(section.virtualAddress));
-        for (std::uint32_t i = 0; i + 6u <= section.rawSize; ++i) {
+        for (std::uint32_t i = 0; i + 6u <= scanBytes; ++i) {
             std::size_t displacementOffset = 0;
             if (code[i] == 0x64u && code[i + 1u] == 0xA1u) {
                 // MOV EAX, FS:[disp32]
@@ -239,13 +241,13 @@ bool PatchXboxTlsArrayAccesses() {
                 if ((modrm & 0xC7u) == 0x05u) {
                     // MOV r32, FS:[disp32]
                     displacementOffset = i + 3u;
-                } else if ((modrm & 0xC7u) == 0x04u && i + 8u <= section.rawSize &&
+                } else if ((modrm & 0xC7u) == 0x04u && i + 8u <= scanBytes &&
                            (code[i + 3u] & 0x07u) == 0x05u) {
                     // MOV r32, FS:[disp32 + index*scale] (no base register).
                     displacementOffset = i + 4u;
                 }
             }
-            if (!displacementOffset || displacementOffset + 4u > section.rawSize)
+            if (!displacementOffset || displacementOffset + 4u > scanBytes)
                 continue;
             std::uint32_t displacement = 0;
             std::memcpy(&displacement, code + displacementOffset, sizeof(displacement));
@@ -256,7 +258,7 @@ bool PatchXboxTlsArrayAccesses() {
             ++g_tlsArrayAccessPatchCount;
         }
         if (g_tlsArrayAccessPatchCount)
-            FlushInstructionCache(GetCurrentProcess(), code, section.rawSize);
+            FlushInstructionCache(GetCurrentProcess(), code, scanBytes);
     }
     std::fprintf(stderr,
         "[XboxRuntime TLS] translated %u executable FS:[4] TLS-array reads to FS:[0x2C]\\n",
