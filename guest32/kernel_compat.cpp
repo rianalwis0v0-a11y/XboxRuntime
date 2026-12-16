@@ -216,12 +216,14 @@ bool PatchXboxTlsArrayAccesses() {
 #pragma pack(pop)
     static_assert(sizeof(TlsPatchSection) == 56, "XBE section header size");
 
-    // MOV EAX, FS:[4]; MOV EAX, [EAX + EDX*4]
-    // becomes MOV EAX, FS:[EDX*4 + 0xE10]; NOP.
-    // The replacement is shorter by one byte and preserves all following
-    // instruction boundaries.
+    // NXDK/Xbox CRT sequence observed in the failing XBE:
+    // MOV EAX, FS:[0x2C]; MOV EAX, [EAX + EDX*4].
+    // Windows FS:[0x2C] is the PE static-TLS vector, not the Xbox
+    // TlsAlloc-style slot array. Redirect the indexed lookup to the Windows
+    // TEB inline TLS slots at FS:[0xE10] using the same index in EDX.
+    // Keep the 9-byte footprint; the final NOP preserves instruction offsets.
     constexpr std::uint8_t xboxTlsLoad[] = {
-        0x64u, 0xA1u, 0x04u, 0x00u, 0x00u, 0x00u,
+        0x64u, 0xA1u, 0x2Cu, 0x00u, 0x00u, 0x00u,
         0x8Bu, 0x04u, 0x90u
     };
     constexpr std::uint8_t windowsTlsLoad[] = {
@@ -257,7 +259,7 @@ bool PatchXboxTlsArrayAccesses() {
             FlushInstructionCache(GetCurrentProcess(), code, scanBytes);
     }
     std::fprintf(stderr,
-        "[XboxRuntime TLS] translated %u Xbox FS:[4]+index TLS loads to Windows TEB.TlsSlots\\n",
+        "[XboxRuntime TLS] translated %u Xbox FS:[0x2C]+index TLS loads to Windows TEB.TlsSlots\\n",
         g_tlsArrayAccessPatchCount);
     return true;
 }
