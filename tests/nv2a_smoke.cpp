@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "../modules/nv2a/nv2a_bridge.h"
 #include <cstdint>
 #include <cstring>
 #include <iostream>
