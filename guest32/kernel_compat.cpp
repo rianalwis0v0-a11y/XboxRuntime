@@ -3299,6 +3299,7 @@ void XboxKernelShutdownTitle() {
 static void ReleaseGuestTls(DWORD& tlsIndex, void*& tlsBlock,
                               uint32_t* tlsIndexSlot) {
     if (tlsIndex != TLS_OUT_OF_INDEXES) {
+        XboxKernelClearGuestTlsTemplate(tlsIndex);
         TlsSetValue(tlsIndex, nullptr);
         if (tlsBlock) HeapFree(GetProcessHeap(), 0, tlsBlock);
         TlsFree(tlsIndex);
@@ -3487,6 +3488,11 @@ DWORD WINAPI XboxKernelStartXbe(void*) {
             return error;
         }
         *tlsIndexSlot = tlsIndex;
+        if (!XboxKernelSetGuestTlsTemplate(tlsIndex, tlsBlock,
+                static_cast<SIZE_T>(total))) {
+            ReleaseGuestTls(tlsIndex, tlsBlock, tlsIndexSlot);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
 
         for (; attachedCallbacks < callbackCount; ++attachedCallbacks) {
             const DWORD callbackStatus = InvokeGuestTlsCallback(
