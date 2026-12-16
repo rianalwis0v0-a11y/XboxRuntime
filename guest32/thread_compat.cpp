@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -98,7 +99,7 @@ DWORD RunGuestSystemRoutine(GuestThreadContext* context) {
         reinterpret_cast<void*>(tlsSlotAddress),
         tlsSlotReadable && tlsSlotRead == sizeof(tlsSlotValue) ? 1u : 0u,
         tlsSlotValue, context->tlsData);
-    OutputDebugStringA(tlsDiagnostic);
+    std::fprintf(stderr, "%s", tlsDiagnostic);
     __try {
         if (context->systemRoutine)
             context->systemRoutine(context->startRoutine, context->startContext);
