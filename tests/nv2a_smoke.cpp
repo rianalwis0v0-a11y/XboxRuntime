@@ -1060,8 +1060,9 @@ int main() {
         /* DMA paging/access/coherency flags are not linear mappings. Until
          * their NV2A semantics are implemented, reject each mode explicitly. */
         const uint32_t unsupportedDmaFlags[] = {
-            XBOX_NV2A_DMA_FLAG_PAGE_TABLE, XBOX_NV2A_DMA_FLAG_PAGE_ENTRY,
-            XBOX_NV2A_DMA_FLAG_ACCESS, XBOX_NV2A_DMA_FLAG_MAPPING_COHERENCY
+            XBOX_NV2A_DMA_FLAG_PAGE_TABLE_PRESENT, XBOX_NV2A_DMA_FLAG_PAGE_ENTRY_LINEAR,
+            XBOX_NV2A_DMA_ACCESS_READ_ONLY, XBOX_NV2A_DMA_ACCESS_WRITE_ONLY,
+            XBOX_NV2A_DMA_ACCESS_RESERVED
         };
         int unsupportedDmaFlagResult = 0;
         for (uint32_t dmaFlag : unsupportedDmaFlags) {
