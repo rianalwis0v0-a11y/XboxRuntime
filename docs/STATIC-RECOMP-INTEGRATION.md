@@ -1,0 +1,58 @@
+# Static Recompilation Execution Mode
+
+## Status
+
+Design and integration audit. This document does not claim that static recompilation is implemented or that any recompiled title runs in XboxRuntime.
+
+## User-visible contract
+
+- Guest XBE execution remains available and remains the default.
+- Static recompilation is an explicitly selected, optional execution mode.
+- The original XBE remains the authoritative game image.
+- Translation and native compilation happen ahead of title execution. Generated C, object files, and a native module may be cached or stored in a temporary build directory.
+- At runtime, the native module is loaded into the XboxRuntime process. Its executable code is mapped into process memory (RAM); the runtime does not launch a separately installed game executable.
+- The title's Xbox data sections, heap, stack, TLS, and address-sensitive structures must retain Xbox virtual-address semantics.
+- Both execution modes must use the same XboxRuntime services for storage, input, audio, graphics, kernel APIs, and networking.
+- Existing guest execution remains available as a fallback. A failed or unsupported recompilation must not silently switch modes or claim success.
+
+## Audited architecture
+
+The current host is x64 and the existing guest is a separate Win32/x86 process (guest32/CMakeLists.txt). The XBE loader maps a validated image and calls the registered ABI v2 backend (modules/xbe_loader/xbe_backend_api.h, modules/xbe_loader/xbe_loader.cpp). The host backend owns a shared guest-memory mapping and starts xbe_guest32.exe (modules/xbox_kernel/xbox_kernel.cpp).
+
+This is a real process/ABI boundary. A recompiled x64 function cannot be called as if it were an x86 guest entry point, and 32-bit guest pointers cannot be cast to host pointers. Static recompilation therefore needs a distinct host-side execution backend or execution-mode provider; it must not be bolted into the existing x86 startGuest callback.
+
+The pinned third_party/xboxrecomp submodule is currently used by the NV2A provider. Upstream XboxRecomp also contains a Python XBE-to-C translation pipeline. Its current CLI emits generated C and headers; the upstream runtime header expects game-specific function lookup callbacks and Xbox memory/kernel initialization. The pipeline is a build-time tool, not an in-memory XBE loader.
+
+## Proposed runtime shape
+
+1. **Mode selection**: introduce a validated execution-mode setting (guest or static-recomp). Default to guest. Reject unknown values. Keep mode selection independent of renderer configuration.
+2. **AOT pipeline**: parse and validate the original XBE; run the upstream disassembly, function-identification, ABI-analysis, and C-recompilation pipeline against that exact binary. Record the XBE hash, tool revision, translation summary, and unresolved instruction/function counts in the build manifest.
+3. **Native module build**: compile generated C and the XboxRuntime integration shim into a title-specific native DLL/module. Use an isolated build directory and deterministic names derived from the XBE hash. Never overwrite the original XBE. Do not load a module whose manifest does not match the requested XBE and toolchain ABI.
+4. **RAM execution**: load the resulting native module into the host process with the platform loader. The module's code pages are mapped into process memory. Keep the module loaded while the title runs and unload it only after all title threads and callbacks have stopped.
+5. **Xbox memory model**: initialize the Xbox 64 MiB memory layout and all required mirrors/aliases before calling generated code. Preserve guest virtual addresses and 32-bit arithmetic. Translate guest pointers through checked helpers; do not reinterpret a 32-bit guest address as an arbitrary x64 pointer.
+6. **Kernel/import bridge**: resolve Xbox kernel ordinals and data exports to XboxRuntime-owned implementations. Preserve calling conventions, stack/register state, TLS, exception handling, and thread semantics. Unsupported imports must fail visibly or use explicitly documented stubs.
+7. **Subsystem bridge**: connect D3D8 calls and COM vtables to the existing D3D8-to-D3D11 provider; connect audio/input/storage to the existing services. Avoid initializing a second independent copy of NV2A state.
+8. **Networking/Insignia**: expose XNet/XSocket APIs to the recompiled module through an x64-safe ABI bridge. The current guest32 networking implementation is compiled for x86 and uses 32-bit handles; it cannot be linked directly into an x64 module. Share the underlying transport service or implement a host-side bridge with fixed-width structures and validated guest buffers. Test Insignia DNS resolution, UDP/TCP, socket lifecycle, and System Link behavior. Do not describe Xbox Live sign-in, secure matchmaking, or QoS as supported until each protocol path is implemented and tested.
+9. **Fallback**: when static compilation is unavailable, translation is incomplete, or the module fails validation, report the reason and offer the existing guest mode. Do not silently run a different mode.
+10. **Diagnostics**: report mode, XBE hash, translator revision, native module path/cache status, translated/failed functions, unresolved calls, unimplemented instructions, import coverage, and networking test status.
+
+## Why a custom executable-page loader is not the first step
+
+The upstream tool emits C source, not a ready-made position-independent machine-code blob with relocation and import metadata. The safest first implementation is to compile that generated C into a title-specific native module and load that module into the host process. The operating system maps its executable sections into RAM and resolves native relocations/imports. A custom VirtualAlloc/manual PE loader would add relocation, unwind, exception, CFG, and import-resolution risks without being necessary to meet the RAM-residency requirement.
+
+A native module is still a runtime-loaded artifact, not a standalone game executable. It can be built in a cache/temp directory and loaded into XboxRuntime; the original XBE remains the game source and title data image.
+
+## Required acceptance tests
+
+- Existing guest mode starts and stops exactly as before.
+- Mode parser defaults to guest and rejects invalid values.
+- Recompiler refuses stale disassembly/ABI data for a different XBE.
+- A small known XBE fixture produces a manifest and native module reproducibly.
+- The module is loaded into the host process; its entry point executes from the loaded module and the module remains resident until title shutdown.
+- Xbox memory-layout tests cover base address, mirrors, bounds, and 32-bit wraparound.
+- Kernel import tests cover function ordinals, data exports, calling conventions, TLS, and failure on unresolved required imports.
+- D3D8 smoke test produces a real host present through the existing renderer.
+- Network tests cover XNet startup/cleanup, DNS success/failure, UDP and TCP, async completion, and socket cleanup.
+- Insignia tests verify zone lookup through the runtime DNS path rather than merely confirming that port 53 is bound.
+- Guest-mode regression tests continue to pass.
+- Retail-title compatibility is not claimed based only on synthetic smoke tests.
