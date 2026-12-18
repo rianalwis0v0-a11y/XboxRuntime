@@ -145,7 +145,8 @@ int wmain() {
         ok = false;
     } else if (dma.dma_target != 0x00020000u ||
                dma.base_address != pushbufferPhysical ||
-               dma.mapped_length != 0x100u) {
+               // NV2A DMA limits are inclusive: limit 0x100 spans 0x101 bytes.
+               dma.mapped_length != 0x101u) {
         std::fprintf(stderr, "FAIL: resolved DMA fields target=%08x base=%08x length=%08x\\n",
             dma.dma_target, dma.base_address, dma.mapped_length);
         ok = false;
