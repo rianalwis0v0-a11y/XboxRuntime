@@ -2241,10 +2241,9 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
 
     if (dma_class != 0x02u && dma_class != 0x03u && dma_class != 0x3Du)
         return 5;
-    /* The NV2A DMA limit is an inclusive final byte offset. Store the
-     * accessible span as limit+1, and validate that complete span without
-     * allowing the addition to wrap. */
-    if (limit >= 0x08000000u)
+    /* NV2A DMA limit is an exclusive end offset: logical offsets >= limit
+     * fault. The mapped byte span is therefore exactly limit bytes. */
+    if (limit > 0x08000000u)
         return 7;
     if (target == XBOX_NV2A_DMA_TARGET_LOCAL ||
         target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
@@ -2252,26 +2251,26 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
          * aperture. Tiled layout is selected by PGRAPH surface/texture
          * state and PFB tile regions, not by changing the DMA byte base. */
         if (base >= XBOX_VRAM_SIZE ||
-            (uint64_t)base + limit >= XBOX_VRAM_SIZE)
+            (uint64_t)base + limit > XBOX_VRAM_SIZE)
             return 7;
     } else if (target == XBOX_NV2A_DMA_TARGET_PCI) {
         /* PCI DMA addresses resolve against the host runtime's explicitly
          * bound guest-physical RAM window. */
         if (!g_guest_physical_memory || base < g_guest_physical_base ||
-            base - g_guest_physical_base >= g_guest_physical_length ||
-            limit >= g_guest_physical_length -
+            base - g_guest_physical_base > g_guest_physical_length ||
+            limit > g_guest_physical_length -
                 (base - g_guest_physical_base))
             return 7;
     } else if (target == XBOX_NV2A_DMA_TARGET_AGP) {
         /* Xbox AGP memory is a linear alias of guest physical RAM at
          * 0xF0000000; the DMA object's address field already masks to its
          * 27-bit aperture offset. A host callback may override this mapping. */
-        if ((uint64_t)base + limit >= 0x08000000ull)
+        if ((uint64_t)base + limit > 0x08000000ull)
             return 7;
         if (!g_agp_translate &&
             (!g_guest_physical_memory || base < g_guest_physical_base ||
-             base - g_guest_physical_base >= g_guest_physical_length ||
-             limit >= g_guest_physical_length -
+             base - g_guest_physical_base > g_guest_physical_length ||
+             limit > g_guest_physical_length -
                 (base - g_guest_physical_base)))
             return 7;
     } else {
@@ -2286,7 +2285,7 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     output->base_address = target == XBOX_NV2A_DMA_TARGET_PCI
         ? base - g_guest_physical_base : base;
     output->limit = limit;
-    output->mapped_length = limit + 1u;
+    output->mapped_length = limit;
     return 0;
 }
 
