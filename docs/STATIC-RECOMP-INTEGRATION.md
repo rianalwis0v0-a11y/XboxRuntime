@@ -56,3 +56,10 @@ A native module is still a runtime-loaded artifact, not a standalone game execut
 - Insignia tests verify zone lookup through the runtime DNS path rather than merely confirming that port 53 is bound.
 - Guest-mode regression tests continue to pass.
 - Retail-title compatibility is not claimed based only on synthetic smoke tests.
+
+
+## Existing Insignia integration gap found during audit
+
+The current DNS module binds UDP and TCP port 53 and fetches the Insignia zone list. The x86 guest networking layer already has an optional Insignia DNS query path: it reads XBOX_RUNTIME_INSIGNIA_DNS_IPV4 and sends A-record queries to that configured resolver, then falls back to the operating-system resolver. XNetDnsLookup reaches that path through XboxNetResolveIPv4.
+
+However, the host orchestrator does not currently configure XBOX_RUNTIME_INSIGNIA_DNS_IPV4, and the DNS module exposes only ModuleStart/ModuleStop. A successful port-53 bind therefore does not prove that guest XNet lookups are using the runtime's Insignia zones. The static-recomp host bridge must not copy this implicit dependency; the runtime needs an explicit resolver endpoint/configuration contract and an integration test that resolves a known Insignia zone through the active DNS server.
