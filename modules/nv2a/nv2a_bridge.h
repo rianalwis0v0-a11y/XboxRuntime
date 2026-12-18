@@ -15,15 +15,19 @@ extern "C" {
 #define XBOX_NV2A_DMA_TARGET_PCI         0x00020000u
 #define XBOX_NV2A_DMA_TARGET_AGP         0x00030000u
 
-/* DMA object control bits. These modes are rejected until the corresponding
- * NV2A page-table and memory-attribute semantics are implemented. */
-#define XBOX_NV2A_DMA_FLAG_PAGE_TABLE          0x00001000u
-#define XBOX_NV2A_DMA_FLAG_PAGE_ENTRY          0x00002000u
-#define XBOX_NV2A_DMA_FLAG_ACCESS              0x00004000u
-#define XBOX_NV2A_DMA_FLAG_MAPPING_COHERENCY   0x00008000u
+/* NV2A DMA object word-0 controls. Paged objects and page-entry-linear
+ * mode remain fail-closed until the legacy NV2A PTE walk is implemented.
+ * Bits 14-15 are a single access field, not coherency flags. */
+#define XBOX_NV2A_DMA_FLAG_PAGE_TABLE_PRESENT 0x00001000u
+#define XBOX_NV2A_DMA_FLAG_PAGE_ENTRY_LINEAR  0x00002000u
+#define XBOX_NV2A_DMA_ACCESS_MASK             0x0000C000u
+#define XBOX_NV2A_DMA_ACCESS_READ_WRITE        0x00000000u
+#define XBOX_NV2A_DMA_ACCESS_READ_ONLY         0x00004000u
+#define XBOX_NV2A_DMA_ACCESS_WRITE_ONLY        0x00008000u
+#define XBOX_NV2A_DMA_ACCESS_RESERVED          0x0000C000u
 #define XBOX_NV2A_DMA_UNSUPPORTED_FLAGS \
-    (XBOX_NV2A_DMA_FLAG_PAGE_TABLE | XBOX_NV2A_DMA_FLAG_PAGE_ENTRY | \
-     XBOX_NV2A_DMA_FLAG_ACCESS | XBOX_NV2A_DMA_FLAG_MAPPING_COHERENCY)
+    (XBOX_NV2A_DMA_FLAG_PAGE_TABLE_PRESENT | XBOX_NV2A_DMA_FLAG_PAGE_ENTRY_LINEAR | \
+     XBOX_NV2A_DMA_ACCESS_MASK)
 
 
 
