@@ -210,10 +210,37 @@ extern "C" XboxNvStatus __stdcall K_ExReadWriteRefurbInfo(
     return static_cast<XboxNvStatus>(kStatusNotSupported);
 }
 
+extern "C" void __stdcall K_AvSendTVEncoderOption(
+    void* registerBase, std::uint32_t option, std::uint32_t param,
+    std::uint32_t* result) {
+    (void)registerBase;
+    (void)param;
+
+    /* The PC host renderer owns display output. Report a VGA-compatible
+     * 640x480 NTSC-M/60Hz mode so NXDK video initialization can proceed,
+     * while treating encoder controls as host-side no-ops. */
+    constexpr std::uint32_t kAvOptionGetSettings = 6u;
+    constexpr std::uint32_t kAvPackVga = 0x00000005u;
+    constexpr std::uint32_t kVideoRegionNtscM = 0x00000100u;
+    constexpr std::uint32_t kVideo60Hz = 0x00400000u;
+    if (option == kAvOptionGetSettings && result) {
+        *result = kAvPackVga | kVideoRegionNtscM | kVideo60Hz;
+    }
+}
+
 extern "C" std::uint32_t __stdcall K_AvSetDisplayMode(
     void* registerBase, std::uint32_t step, std::uint32_t displayMode,
     std::uint32_t sourceColorFormat, std::uint32_t pitch, std::uint32_t frameBuffer) {
-    (void)registerBase; (void)step; (void)displayMode;
-    (void)sourceColorFormat; (void)pitch; (void)frameBuffer;
-    return kStatusNotSupported;
+    (void)registerBase;
+    (void)step;
+    (void)displayMode;
+    (void)sourceColorFormat;
+    (void)pitch;
+    (void)frameBuffer;
+
+    /* Xbox AV hardware is not present on the PC. Accept the guest's mode
+     * request as a compatibility no-op; the NV2A host renderer owns the
+     * fixed 640x480 BGRA8 window and presentation path. Zero ends the
+     * AvSetDisplayMode step sequence. */
+    return 0;
 }

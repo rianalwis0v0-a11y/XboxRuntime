@@ -8,6 +8,7 @@
 #include "nv2a_state.h"
 #include "nv2a_pgraph_d3d11.h"
 #include "d3d8_xbox.h"
+#include "d3d8_internal.h"
 #include "d3d8_swizzle.h"
 #include "d3d8_vsh.h"
 
@@ -36,6 +37,7 @@ static int g_started;
 static uint32_t g_mmio_read_count;
 static uint32_t g_mmio_write_count;
 static uint32_t g_dma_push_count;
+static volatile LONG g_present_count;
 static IDirect3D8* g_d3d8_factory;
 static IDirect3DDevice8* g_d3d8_device;
 static uint32_t g_transform_execution_mode;
@@ -90,10 +92,13 @@ static int dma_can_read(const XboxNV2A_DMA_INFO* dma)
     return dma && (dma->dma_class == 0x02u || dma->dma_class == 0x3Du);
 }
 
-/* Resolve a checked byte span from NV2A local VRAM, explicitly bound PCI
- * memory, or the host-supplied AGP/GART adapter. DMA target encodings are
- * defined by the NV2A object format; NVM_TILED is rejected until tile
- * address swizzling is implemented. */
+/* Resolve a checked byte span from NV2A local VRAM (linear or NVM_TILED),
+ * explicitly bound PCI memory, or the host-supplied AGP/GART adapter.
+ *
+ * NVM_TILED is still a VRAM address-space selection: the DMA object's base
+ * and limit remain byte offsets into the shared VRAM aperture. Tile-region
+ * layout is consumed by the relevant PGRAPH surface/texture path; it is not
+ * a second DMA base-address transform. */
 static int dma_get_span(const XboxNV2A_DMA_INFO* dma, uint32_t offset,
                         uint32_t length, const uint8_t** output)
 {
@@ -104,7 +109,8 @@ static int dma_get_span(const XboxNV2A_DMA_INFO* dma, uint32_t offset,
         return 0;
 
     const uint64_t address = (uint64_t)dma->base_address + offset;
-    if (dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL) {
+    if (dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL ||
+        dma->dma_target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
         if (!g_vram || address > XBOX_VRAM_SIZE ||
             length > (uint64_t)XBOX_VRAM_SIZE - address)
             return 0;
@@ -194,6 +200,7 @@ static int g_surface_bound;
 
 static int update_surface_target(void);
 static void sync_surface_to_vram(void);
+static int present_surface_to_window(void);
 static void release_surface_targets(void);
 
 
@@ -600,6 +607,18 @@ static int apply_nv2a_combiner_method(uint32_t method, uint32_t parameter)
 static void submit_pgraph_method(uint32_t channel, uint32_t subchannel, uint32_t method,
                                  uint32_t parameter)
 {
+    /* A normal NV097 flip marks a completed frame. PBKIT homebrew uses the
+     * NV097_NO_OPERATION/FIRE_INTERRUPT method with PB_FINISHED (0xFAB) as
+     * its frame-ready marker. Both paths flush translated draws and present
+     * the active Xbox surface to the host swap-chain. */
+    if (method == NV097_FLIP_INCREMENT_WRITE ||
+        (method == NV097_NO_OPERATION && parameter == 0x0FABu)) {
+        pgraph_method(g_gpu, subchannel, method, parameter);
+        pgraph_d3d11_flush();
+        (void)present_surface_to_window();
+        return;
+    }
+
     /* Kelvin transform program and constant upload ports. */
     if (method == 0x1E94u) {
         g_transform_execution_mode = parameter;
@@ -816,6 +835,7 @@ int __cdecl ModuleStartWithMemory(void* sharedMemory, uint32_t sharedMemorySize)
     g_mmio_read_count = 0;
     g_mmio_write_count = 0;
     g_dma_push_count = 0;
+    InterlockedExchange(&g_present_count, 0);
     // The combined kernel maps one named section into both the host and x86
     // guest. The provider must use that exact backing store: a private VRAM
     // allocation would make guest CPU writes invisible to NV2A DMA/PGRAPH.
@@ -928,6 +948,7 @@ uint64_t __cdecl XboxNV2A_ReadRegister(
     if (access_size != 1 && access_size != 2 && access_size != 4)
         return 0;
 
+    ++g_mmio_read_count;
     return nv2a_mmio_read(g_gpu, (hwaddr)register_offset, access_size);
 }
 
@@ -943,6 +964,7 @@ int __cdecl XboxNV2A_WriteRegister(
     if (access_size != 1 && access_size != 2 && access_size != 4)
         return 2;
 
+    ++g_mmio_write_count;
     nv2a_mmio_write(g_gpu, (hwaddr)register_offset, value, access_size);
 
     /* PFIFO CACHE1 DMA mode: a PUT write kicks the validated software pusher. */
@@ -1933,6 +1955,79 @@ static void sync_surface_to_vram(void)
         (void)copy_zeta_surface_to_vram(g_zeta_surface, &g_bound_surface_info);
 }
 
+/* Present the translated Xbox color surface without a CPU readback. The
+ * swap-chain uses BGRA8 to match the common Xbox A8R8G8B8 framebuffer byte
+ * layout. Unsupported size/format combinations are rejected rather than
+ * displaying stale or incorrectly interpreted pixels. */
+static int present_surface_to_window(void)
+{
+    if (!g_surface_bound || !g_color_surface || !g_d3d8_device)
+        return 1;
+
+    ID3D11DeviceContext* context = d3d8_GetD3D11Context();
+    IDXGISwapChain* swap_chain = d3d8_GetSwapChain();
+    if (!context || !swap_chain)
+        return 2;
+
+    D3D8Surface* source = (D3D8Surface*)g_color_surface;
+    if (!source->d3d11_texture || !source->rtv)
+        return 3;
+
+    /* Keep the worker-thread window responsive without allowing a close
+     * message to terminate the entire host process. */
+    MSG message;
+    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT)
+            return 4;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    ID3D11Texture2D* back_buffer = NULL;
+    HRESULT hr = IDXGISwapChain_GetBuffer(
+        swap_chain, 0, &IID_ID3D11Texture2D, (void**)&back_buffer);
+    if (FAILED(hr) || !back_buffer)
+        return 5;
+
+    D3D11_TEXTURE2D_DESC source_desc, back_desc;
+    ID3D11Texture2D_GetDesc(source->d3d11_texture, &source_desc);
+    ID3D11Texture2D_GetDesc(back_buffer, &back_desc);
+    if (source_desc.Width != back_desc.Width ||
+        source_desc.Height != back_desc.Height ||
+        source_desc.Format != back_desc.Format ||
+        source_desc.SampleDesc.Count != back_desc.SampleDesc.Count ||
+        source_desc.SampleDesc.Count != 1u) {
+        ID3D11Texture2D_Release(back_buffer);
+        return 6;
+    }
+
+    ID3D11DeviceContext_CopyResource(
+        context, (ID3D11Resource*)back_buffer,
+        (ID3D11Resource*)source->d3d11_texture);
+    ID3D11Texture2D_Release(back_buffer);
+
+    ID3D11RenderTargetView* default_target = d3d8_GetDefaultRTV();
+    hr = default_target ? d3d8_gamma_begin(default_target) : E_NOINTERFACE;
+    if (SUCCEEDED(hr)) {
+        hr = IDXGISwapChain_Present(swap_chain, 1u, 0u);
+        d3d8_gamma_end(default_target);
+    }
+
+    /* CopyResource and Present may change the immediate context's output
+     * binding. Restore the Xbox render target before the next guest draw. */
+    ID3D11RenderTargetView* render_target = source->rtv;
+    ID3D11DepthStencilView* depth_target = g_zeta_surface
+        ? ((D3D8Surface*)g_zeta_surface)->dsv : NULL;
+    ID3D11DeviceContext_OMSetRenderTargets(
+        context, 1, &render_target, depth_target);
+
+    if (FAILED(hr))
+        return 7;
+
+    InterlockedIncrement(&g_present_count);
+    return 0;
+}
+
 static void release_surface_targets(void)
 {
     if (g_color_surface && g_color_surface->lpVtbl && g_color_surface->lpVtbl->Release)
@@ -2138,31 +2233,47 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     const uint32_t address = (frame & 0xFFFFF000u) | (flags & 0xFFF00000u);
     const uint32_t base = address & 0x07FFFFFFu;
 
+    /* The object also carries page-table, page-entry, access and mapping-
+     * coherency controls. This bridge has no NV2A PTE walker yet, so do not
+     * silently treat any of those modes as a linear byte span. */
+    if (flags & XBOX_NV2A_DMA_UNSUPPORTED_FLAGS)
+        return 6;
+
     if (dma_class != 0x02u && dma_class != 0x03u && dma_class != 0x3Du)
         return 5;
-    if (target == XBOX_NV2A_DMA_TARGET_LOCAL) {
-        if (base >= XBOX_VRAM_SIZE || limit > XBOX_VRAM_SIZE - base)
+    /* The NV2A DMA limit is an inclusive final byte offset. Store the
+     * accessible span as limit+1, and validate that complete span without
+     * allowing the addition to wrap. */
+    if (limit >= 0x08000000u)
+        return 7;
+    if (target == XBOX_NV2A_DMA_TARGET_LOCAL ||
+        target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
+        /* Both NVM and NVM_TILED address the same 64 MiB physical VRAM
+         * aperture. Tiled layout is selected by PGRAPH surface/texture
+         * state and PFB tile regions, not by changing the DMA byte base. */
+        if (base >= XBOX_VRAM_SIZE ||
+            (uint64_t)base + limit >= XBOX_VRAM_SIZE)
             return 7;
     } else if (target == XBOX_NV2A_DMA_TARGET_PCI) {
         /* PCI DMA addresses resolve against the host runtime's explicitly
          * bound guest-physical RAM window. */
         if (!g_guest_physical_memory || base < g_guest_physical_base ||
-            base - g_guest_physical_base > g_guest_physical_length ||
-            limit > g_guest_physical_length - (base - g_guest_physical_base))
+            base - g_guest_physical_base >= g_guest_physical_length ||
+            limit >= g_guest_physical_length -
+                (base - g_guest_physical_base))
             return 7;
     } else if (target == XBOX_NV2A_DMA_TARGET_AGP) {
         /* Xbox AGP memory is a linear alias of guest physical RAM at
          * 0xF0000000; the DMA object's address field already masks to its
          * 27-bit aperture offset. A host callback may override this mapping. */
-        if ((uint64_t)base + limit > 0x08000000ull)
+        if ((uint64_t)base + limit >= 0x08000000ull)
             return 7;
         if (!g_agp_translate &&
             (!g_guest_physical_memory || base < g_guest_physical_base ||
-             base - g_guest_physical_base > g_guest_physical_length ||
-             limit > g_guest_physical_length - (base - g_guest_physical_base)))
+             base - g_guest_physical_base >= g_guest_physical_length ||
+             limit >= g_guest_physical_length -
+                (base - g_guest_physical_base)))
             return 7;
-    } else if (target == XBOX_NV2A_DMA_TARGET_LOCAL_TILED) {
-        return 6; /* Valid target encoding, tiled address swizzle not implemented. */
     } else {
         return 6; /* Unknown DMA target encoding. */
     }
@@ -2175,7 +2286,7 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     output->base_address = target == XBOX_NV2A_DMA_TARGET_PCI
         ? base - g_guest_physical_base : base;
     output->limit = limit;
-    output->mapped_length = limit;
+    output->mapped_length = limit + 1u;
     return 0;
 }
 
@@ -3266,11 +3377,10 @@ static int walk_dma_pushbuffer(uint32_t channel, const uint8_t* memory,
     uint32_t validation_engines[8];
     memcpy(validation_engines, g_bound_engine[channel], sizeof(validation_engines));
     int non_incrementing = 0;
-    /* NV4 CALL/RETURN is a stack, not a single saved return address. Keep
-     * the depth bounded so recursive/malicious streams cannot exhaust host
-     * memory or bypass the command-step budget. */
-    uint32_t subroutine_returns[16];
-    uint32_t call_depth = 0;
+    /* NV1A/NV2A NV4-style mode has one active subroutine return slot.
+     * A second CALL while that slot is occupied raises CALL_SUBR_ACTIVE. */
+    uint32_t subroutine_return = 0;
+    int subroutine_active = 0;
 
     if (!memory || (get & 3u) || (put & 3u) || get > mapped_length || put > mapped_length)
         return 1;
@@ -3312,15 +3422,17 @@ static int walk_dma_pushbuffer(uint32_t channel, const uint8_t* memory,
             get = target;
         } else if ((word & 3u) == 2u) {
             const uint32_t target = word & 0xFFFFFFFCu;
-            if (call_depth >= (uint32_t)(sizeof(subroutine_returns) / sizeof(subroutine_returns[0])))
-                return 5; /* CALL_ACTIVE / bounded stack overflow. */
+            if (subroutine_active)
+                return 5; /* CALL_SUBR_ACTIVE: NV2A has one return slot. */
             if (target >= mapped_length)
                 return 4; /* Invalid target is a protection fault, not CALL_ACTIVE. */
-            subroutine_returns[call_depth++] = get;
+            subroutine_return = get;
+            subroutine_active = 1;
             get = target;
         } else if (word == 0x00020000u) {
-            if (!call_depth) return 6;
-            get = subroutine_returns[--call_depth];
+            if (!subroutine_active) return 6;
+            get = subroutine_return;
+            subroutine_active = 0;
         } else if ((word & 0xE0030003u) == 0u) {
             method = ((word >> 2) & 0x7FFu) * 4u;
             subchannel = (word >> 13) & 7u;
@@ -3343,7 +3455,7 @@ static int walk_dma_pushbuffer(uint32_t channel, const uint8_t* memory,
         }
     }
 
-    if (remaining || call_depth) return 9;
+    if (remaining || subroutine_active) return 9;
     if (final_get) *final_get = get;
     if (methods_submitted) *methods_submitted = methods;
     return 0;
@@ -3450,8 +3562,11 @@ int __cdecl XboxNV2A_SubmitDMAInstance(uint32_t channel, uint32_t instance_offse
 
     const int result = resolve_dma_instance(instance_offset, 0u, 0u, &dma);
     if (result != 0) return 2 + result;
-    return submit_dma_pushbuffer_info(channel, &dma, get, put,
-                                      new_get, methods_submitted);
+    const int submit_result = submit_dma_pushbuffer_info(
+        channel, &dma, get, put, new_get, methods_submitted);
+    if (submit_result == 0)
+        ++g_dma_push_count;
+    return submit_result;
 }
 
 static int walk_pushbuffer(uint32_t offset, uint32_t byte_length, uint32_t* submitted, int dispatch)
@@ -3553,7 +3668,15 @@ int __cdecl XboxNV2A_GetStats(XboxNV2A_STATS* output)
     output->methods_ignored = stats.methods_ignored >= g_pgraph_fallback_methods
         ? stats.methods_ignored - g_pgraph_fallback_methods : 0;
     output->clears = stats.clears;
+    output->mmio_reads = g_mmio_read_count;
+    output->mmio_writes = g_mmio_write_count;
+    output->dma_pushes = g_dma_push_count;
     return 0;
+}
+
+uint32_t __cdecl XboxNV2A_GetPresentationCount(void)
+{
+    return (uint32_t)InterlockedCompareExchange(&g_present_count, 0, 0);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
