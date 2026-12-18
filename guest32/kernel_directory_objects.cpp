@@ -203,6 +203,41 @@ extern "C" LONG __stdcall K_NtOpenDirectoryObject(
 }
 
 
+extern "C" LONG __stdcall K_NtOpenSymbolicLinkObject(
+    HANDLE* linkHandle, ULONG desiredAccess, void* rawAttributes) {
+    constexpr LONG kStatusAccessViolation = static_cast<LONG>(0xC0000005u);
+    constexpr LONG kStatusInvalidParameter = static_cast<LONG>(0xC000000Du);
+    constexpr LONG kStatusObjectNameNotFound = static_cast<LONG>(0xC0000034u);
+
+    if (!GuestSpanAccessible(linkHandle, sizeof(*linkHandle), true))
+        return kStatusAccessViolation;
+    const HANDLE empty = nullptr;
+    std::memcpy(linkHandle, &empty, sizeof(empty));
+    if (!GuestSpanAccessible(rawAttributes,
+            sizeof(GuestObjectAttributesDirectory), false))
+        return kStatusAccessViolation;
+
+    GuestObjectAttributesDirectory attributes{};
+    std::memcpy(&attributes, rawAttributes, sizeof(attributes));
+    if (!attributes.ObjectName ||
+        !GuestSpanAccessible(attributes.ObjectName,
+            sizeof(GuestAnsiStringDirectory), false))
+        return kStatusInvalidParameter;
+
+    GuestAnsiStringDirectory objectName{};
+    std::memcpy(&objectName, attributes.ObjectName, sizeof(objectName));
+    if (objectName.Length > objectName.MaximumLength ||
+        objectName.Length > 0x1000u ||
+        (objectName.Length &&
+         !GuestSpanAccessible(objectName.Buffer, objectName.Length, false)))
+        return kStatusInvalidParameter;
+
+    /* The runtime has no symbolic-link object namespace yet. Return a
+     * normal NTSTATUS instead of routing this import to the fatal stub. */
+    (void)desiredAccess;
+    return kStatusObjectNameNotFound;
+}
+
 #pragma pack(push, 4)
 struct GuestObjectDirectoryInformation {
     GuestAnsiStringDirectory Name;

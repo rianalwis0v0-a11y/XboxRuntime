@@ -170,6 +170,22 @@ int wmain() {
         writeRamin(dmaInstance, invalidDmaObject, sizeof(invalidDmaObject)) == 0);
     CHECK_STAGE("reject out-of-range DMA object",
         resolveDmaHandle(0u, dmaHandle, &dma) != 0);
+    const std::uint32_t exactFitDmaObject[3] = {
+        0x00020002u, 0x100u, guestRamBytes - 0x100u
+    };
+    CHECK_STAGE("write exact-fit exclusive DMA object",
+        writeRamin(dmaInstance, exactFitDmaObject, sizeof(exactFitDmaObject)) == 0);
+    CHECK_STAGE("accept DMA span ending exactly at RAM boundary",
+        resolveDmaHandle(0u, dmaHandle, &dma) == 0 &&
+        dma.base_address == guestRamBytes - 0x100u &&
+        dma.mapped_length == 0x100u);
+    const std::uint32_t oneBytePastDmaObject[3] = {
+        0x00020002u, 0x101u, guestRamBytes - 0x100u
+    };
+    CHECK_STAGE("write one-byte-past DMA object",
+        writeRamin(dmaInstance, oneBytePastDmaObject, sizeof(oneBytePastDmaObject)) == 0);
+    CHECK_STAGE("reject DMA span one byte past RAM boundary",
+        resolveDmaHandle(0u, dmaHandle, &dma) != 0);
     CHECK_STAGE("unbind guest physical RAM",
         bindGuestPhysicalMemory(0u, nullptr, 0u) == 0);
     CHECK_STAGE("reject DMA after unbind",

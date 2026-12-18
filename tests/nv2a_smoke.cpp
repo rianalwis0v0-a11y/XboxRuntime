@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "../modules/nv2a/nv2a_bridge.h"
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -682,7 +683,7 @@ int main() {
     const uint32_t ramhtEntry[2] = {
         dmaHandle, 0x80000000u | (channel << 24) | (1u << 16) | 0x10u
     };
-    const uint32_t dmaObject[3] = { 0x00000002u, 0x00000FFFu, 0x00001000u };
+    const uint32_t dmaObject[3] = { 0x00000002u, 0x00001000u, 0x00001000u };
     uint32_t ramhtContext = 0;
     DmaInfo dmaInfo{};
     if (write(0x2210u, 0u, 4u) != 0 ||
@@ -693,7 +694,7 @@ int main() {
         resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
         dmaInfo.instance_offset != 0x100u || dmaInfo.dma_class != 2u ||
         dmaInfo.engine != 1u || dmaInfo.base_address != 0x1000u ||
-        dmaInfo.mapped_length != 0x0FFFu ||
+        dmaInfo.mapped_length != 0x1000u ||
         lookupRamht(channel, dmaHandle + 1u, &ramhtContext) == 0 ||
         lookupRamht(channel + 1u, dmaHandle, &ramhtContext) == 0) {
         std::cerr << "FAIL: RAMHT lookup / DMA object resolution\\n";
@@ -712,7 +713,7 @@ int main() {
         };
         std::memcpy(guestPhysical.data(), pciStream, sizeof(pciStream));
         const uint32_t pciDmaObject[3] = {
-            0x00020002u, 0x00000FFFu, pciPhysicalBase
+            0x00020002u, 0x00001000u, pciPhysicalBase
         };
         DmaInfo pciInfo{};
         uint32_t pciGet = 0, pciMethods = 0;
@@ -743,8 +744,8 @@ int main() {
     /* DMA object validation must reject unsupported memory targets/classes
      * and spans that overflow the local VRAM aperture, then accept the
      * restored valid object. PCI/AGP is deliberately fail-closed until mapped. */
-    const uint32_t dmaBadTarget[3] = {
-        0x00010002u, 0x00000FFFu, 0x00001000u
+    const uint32_t dmaUnavailablePci[3] = {
+        0x00020002u, 0x00000FFFu, 0x00001000u
     };
     const uint32_t dmaBadClass[3] = {
         0x00000099u, 0x00000FFFu, 0x00001000u
@@ -752,15 +753,22 @@ int main() {
     const uint32_t dmaBadRange[3] = {
         0x00000002u, 0x00002000u, 0x03FFF000u
     };
-    if (writeRamin(0x100u, dmaBadTarget, sizeof(dmaBadTarget)) != 0 ||
+    const uint32_t dmaLastByteValid[3] = {
+        0x00000002u, 0x00001000u, 0x03FFF000u
+    };
+    if (writeRamin(0x100u, dmaUnavailablePci, sizeof(dmaUnavailablePci)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaBadClass, sizeof(dmaBadClass)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
         writeRamin(0x100u, dmaBadRange, sizeof(dmaBadRange)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
+        writeRamin(0x100u, dmaLastByteValid, sizeof(dmaLastByteValid)) != 0 ||
+        resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
+        dmaInfo.base_address != 0x03FFF000u ||
+        dmaInfo.mapped_length != 0x1000u ||
         writeRamin(0x100u, dmaObject, sizeof(dmaObject)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) != 0 ||
-        dmaInfo.base_address != 0x1000u || dmaInfo.mapped_length != 0x0FFFu) {
+        dmaInfo.base_address != 0x1000u || dmaInfo.mapped_length != 0x1000u) {
         std::cerr << "FAIL: NV2A DMA target/class/range validation\\n";
         stop();
         return 1;
@@ -1013,16 +1021,65 @@ int main() {
         const int restoreAgpResolverResult = bindAgpTranslator(
             TranslateTestAgp, &agpView);
 
-        /* NVM_TILED (0x00010000) is not AGP and must never reach the GART
-         * callback. Until tile swizzling is implemented, reject it cleanly. */
+        /* NVM_TILED is a VRAM target, not AGP/GART. Its DMA base remains
+         * a bounded VRAM byte offset; PGRAPH applies the selected tiled
+         * surface layout when interpreting the resource. Exercise both the
+         * RAMHT/pushbuffer path and actual vertex/texture reads. */
+        constexpr uint32_t tiledBase = 0x2000u;
         const uint32_t tiledDmaObject[3] = {
-            0x00010002u, 0x00000FFFu, agpBase
+            0x00010002u, 0x00000FFFu, tiledBase
         };
         const int tiledObjectResult = writeRamin(
             0x100u, tiledDmaObject, sizeof(tiledDmaObject));
+        const int tiledStreamWrite = writeVram(
+            tiledBase, agpContextStream, sizeof(agpContextStream));
+        const int tiledVertexWrite = writeVram(
+            tiledBase + 0x300u, agpVertexData, sizeof(agpVertexData));
+        const int tiledTextureWrite = writeVram(
+            tiledBase + 0x500u, agpTextureData, sizeof(agpTextureData));
         DmaInfo tiledResolvedInfo{};
         const int tiledResolveResult = resolveDma(
             channel, dmaHandle, &tiledResolvedInfo);
+        uint32_t tiledGet = 0, tiledMethods = 0;
+        const int tiledPushResult = submitDmaPush(channel, dmaHandle, 0u,
+            sizeof(agpContextStream), &tiledGet, &tiledMethods);
+        float tiledFetchedVertices[6]{};
+        uint8_t tiledDecodedTexture[16]{};
+        uint32_t tiledTexturePitch = 0;
+        const int tiledVertexResult =
+            submit(0u, 0x1720u, 0x300u) == 0 &&
+            submit(0u, 0x1760u, (12u << 8) | (3u << 4) | 2u) == 0
+            ? readVertexArray(channel, 0u, 0u, 0u, 2u,
+                tiledFetchedVertices, sizeof(tiledFetchedVertices),
+                &vertexStride, &vertexElementBytes) : -1;
+        const int tiledTextureResult = decodeTextureFromDma(channel, 0u,
+            0x0184u, 0x500u, 0x1200u, 2u, 2u, 8u,
+            tiledDecodedTexture, sizeof(tiledDecodedTexture),
+            &tiledTexturePitch);
+
+        /* DMA paging/access/coherency flags are not linear mappings. Until
+         * their NV2A semantics are implemented, reject each mode explicitly. */
+        const uint32_t unsupportedDmaFlags[] = {
+            XBOX_NV2A_DMA_FLAG_PAGE_TABLE_PRESENT, XBOX_NV2A_DMA_FLAG_PAGE_ENTRY_LINEAR,
+            XBOX_NV2A_DMA_ACCESS_READ_ONLY, XBOX_NV2A_DMA_ACCESS_WRITE_ONLY,
+            XBOX_NV2A_DMA_ACCESS_RESERVED
+        };
+        int unsupportedDmaFlagResult = 0;
+        for (uint32_t dmaFlag : unsupportedDmaFlags) {
+            const uint32_t flaggedDmaObject[3] = {
+                0x00000002u | dmaFlag, 0x00000FFFu, 0u
+            };
+            if (writeRamin(0x100u, flaggedDmaObject,
+                           sizeof(flaggedDmaObject)) != 0) {
+                unsupportedDmaFlagResult = -1;
+                break;
+            }
+            DmaInfo flaggedInfo{};
+            if (resolveDma(channel, dmaHandle, &flaggedInfo) != 6) {
+                unsupportedDmaFlagResult = 1;
+                break;
+            }
+        }
         const int restoreObject = writeRamin(0x100u, dmaObject, sizeof(dmaObject));
         const uint32_t restoreContexts[] = {
             (1u << 18) | 0x019Cu, dmaHandle,
@@ -1044,7 +1101,18 @@ int main() {
             textureResult != 0 || agpTexturePitch != 8u ||
             agpDecodedTexture[0] != 1u || agpDecodedTexture[1] != 2u ||
             agpDecodedTexture[2] != 3u ||
-            tiledObjectResult != 0 || tiledResolveResult != 6 ||
+            tiledObjectResult != 0 || tiledStreamWrite != 0 ||
+            tiledVertexWrite != 0 || tiledTextureWrite != 0 ||
+            tiledResolveResult != 0 ||
+            tiledResolvedInfo.dma_target != 0x00010000u ||
+            tiledPushResult != 0 || tiledGet != sizeof(agpContextStream) ||
+            tiledMethods != 3u || tiledVertexResult != 0 ||
+            std::memcmp(agpVertexData, tiledFetchedVertices,
+                sizeof(agpVertexData)) != 0 ||
+            tiledTextureResult != 0 || tiledTexturePitch != 8u ||
+            tiledDecodedTexture[0] != 1u || tiledDecodedTexture[1] != 2u ||
+            tiledDecodedTexture[2] != 3u ||
+            unsupportedDmaFlagResult != 0 ||
             restoreObject != 0 || restoreStream != 0 ||
             restoreGet != sizeof(restoreContexts) || restoreMethods != 3u ||
             unbindResult != 0) {
@@ -1058,6 +1126,7 @@ int main() {
                       << " vertex=" << vertexResult << " texture=" << textureResult
                       << " pitch=" << agpTexturePitch
                       << " tiled=" << tiledObjectResult << "/" << tiledResolveResult
+                      << " pagingFlags=" << unsupportedDmaFlagResult
                       << " restore=" << restoreObject << "/" << restoreStream
                       << " unbind=" << unbindResult << "\\n";
             stop();
@@ -1409,93 +1478,26 @@ int main() {
         return 1;
     }
 
-    /* Nested CALL/RETURN must unwind correctly through three PGRAPH DMA binds. */
-    const uint32_t nestedDmaCallStream[] = {
-        0x0000001Au,                         /* Main CALL -> outer routine at +24 */
-        (1u << 18) | 0x0180u, dmaHandle,    /* Main continuation: bind DMA_A */
-        0u, 0u, 0u,                          /* Padding before outer routine */
-        0x0000002Au,                         /* Outer CALL -> inner routine at +40 */
-        (1u << 18) | 0x0184u, dmaHandle,    /* Outer continuation: bind DMA_B */
-        0x00020000u,                         /* Return from outer routine */
-        (1u << 18) | 0x0188u, dmaHandle,    /* Inner routine: bind DMA_C */
-        0x00020000u                          /* Return from inner routine */
+    /* NV2A has one active NV4-style subroutine return slot. A nested
+     * CALL must raise CALL_SUBR_ACTIVE, and validation must reject the
+     * complete stream before the main-stream PGRAPH method is dispatched. */
+    const uint32_t nestedCallStream[] = {
+        0x0000000Eu,                         /* CALL +12 */
+        (1u << 18) | 0x1D90u, 0xFFAA55CCu,  /* Must not dispatch after CALL */
+        0x00000016u,                         /* Nested CALL +20 -> CALL_SUBR_ACTIVE */
+        0x00020000u, 0x00020000u
     };
-    DmaInfo nestedA{}, nestedB{}, nestedC{};
-    if (writeVram(0x1000u, nestedDmaCallStream, sizeof(nestedDmaCallStream)) != 0 ||
-        submitDmaPush(channel, dmaHandle, 0u, 12u, &dmaGet, &dmaMethods) != 0 ||
-        dmaGet != 12u || dmaMethods != 3u ||
-        getDmaContext(channel, 0u, 0x0180u, &nestedA) != 0 ||
-        getDmaContext(channel, 0u, 0x0184u, &nestedB) != 0 ||
-        getDmaContext(channel, 0u, 0x0188u, &nestedC) != 0 ||
-        nestedA.handle != dmaHandle || nestedB.handle != dmaHandle ||
-        nestedC.handle != dmaHandle) {
-        std::cerr << "FAIL: nested NV2A DMA CALL/RETURN execution\\n";
-        stop();
-        return 1;
-    }
-
-    /* Circular PFIFO queues may have GET > PUT after PUT wraps.
-     * The command stream must explicitly JUMP back to offset zero. */
-    {
-        const uint32_t jumpToZero = 0x20000000u;
-        const uint32_t wrappedCommands[] = {
-            (1u << 18) | 0x018Cu, dmaHandle
-        };
-        DmaInfo wrappedContext{};
-        if (writeVram(0x1000u + 0xFF4u, &jumpToZero, sizeof(jumpToZero)) != 0 ||
-            writeVram(0x1000u, wrappedCommands, sizeof(wrappedCommands)) != 0 ||
-            submitDmaPush(channel, dmaHandle, 0xFF4u, 8u,
-                &dmaGet, &dmaMethods) != 0 ||
-            dmaGet != 8u || dmaMethods != 1u ||
-            getDmaContext(channel, 0u, 0x018Cu, &wrappedContext) != 0 ||
-            wrappedContext.handle != dmaHandle) {
-            std::cerr << "FAIL: NV2A DMA ring wrap with JUMP and GET > PUT\\n";
-            stop();
-            return 1;
-        }
-    }
-
-    /* Exactly 16 nested calls are accepted; a 17th level reports CALL_ACTIVE. */
-    std::vector<uint32_t> maxCallDepthStream(33u, 0u);
-    maxCallDepthStream[0] = 0x0000000Au; /* CALL +8 -> first subroutine */
-    maxCallDepthStream[1] = 0x00000009u; /* After unwind, jump to PUT (+8) */
-    for (uint32_t depth = 1u; depth < 16u; ++depth) {
-        const uint32_t callIndex = depth * 2u;
-        maxCallDepthStream[callIndex] = ((callIndex + 2u) * 4u) | 2u;
-        maxCallDepthStream[callIndex + 1u] = 0x00020000u;
-    }
-    maxCallDepthStream[32] = 0x00020000u;
-    if (writeVram(0x1000u, maxCallDepthStream.data(),
-                  (uint32_t)(maxCallDepthStream.size() * sizeof(uint32_t))) != 0 ||
-        submitDmaPush(channel, dmaHandle, 0u, 4u, &dmaGet, &dmaMethods) != 0 ||
-        dmaGet != 4u || dmaMethods != 0u) {
-        std::cerr << "FAIL: NV2A DMA CALL stack rejected the supported 16-level depth\\n";
-        stop();
-        return 1;
-    }
-
-    std::vector<uint32_t> overflowCallDepthStream(37u, 0u);
-    overflowCallDepthStream[0] = 0x0000000Au;
-    overflowCallDepthStream[1] = 0x00000009u;
-    overflowCallDepthStream[2] = (1u << 18) | 0x1D90u; /* Must not dispatch before overflow is found. */
-    overflowCallDepthStream[3] = 0xFFAA55CCu;
-    for (uint32_t depth = 1u; depth < 17u; ++depth) {
-        const uint32_t callIndex = 2u + depth * 2u;
-        overflowCallDepthStream[callIndex] = ((callIndex + 2u) * 4u) | 2u;
-        overflowCallDepthStream[callIndex + 1u] = 0x00020000u;
-    }
-    overflowCallDepthStream[36] = 0x00020000u;
-    Stats beforeDepthOverflow{}, afterDepthOverflow{};
-    if (getStats(&beforeDepthOverflow) != 0 ||
-        writeVram(0x1000u, overflowCallDepthStream.data(),
-                  (uint32_t)(overflowCallDepthStream.size() * sizeof(uint32_t))) != 0 ||
+    Stats beforeNestedCall{}, afterNestedCall{};
+    if (getStats(&beforeNestedCall) != 0 ||
+        writeVram(0x1000u, nestedCallStream, sizeof(nestedCallStream)) != 0 ||
         submitDmaPush(channel, dmaHandle, 0u, 4u, &dmaGet, &dmaMethods) == 0 ||
-        getStats(&afterDepthOverflow) != 0 || dmaMethods != 0u ||
-        beforeDepthOverflow.methods_handled != afterDepthOverflow.methods_handled ||
+        dmaMethods != 0u ||
+        getStats(&afterNestedCall) != 0 ||
+        beforeNestedCall.methods_handled != afterNestedCall.methods_handled ||
         (read(0x2100u, 4u) & 0x1000u) == 0u ||
         (read(0x3228u, 4u) >> 29) != 1u ||
         write(0x2100u, 0x1000u, 4u) != 0) {
-        std::cerr << "FAIL: NV2A DMA CALL stack overflow was not rejected before dispatch\\n";
+        std::cerr << "FAIL: NV2A nested CALL was not rejected atomically with CALL_SUBR_ACTIVE\\n";
         stop();
         return 1;
     }

@@ -1,5 +1,7 @@
 # NV2A / D3D translation integration
 
+> Current feature matrix and remaining work: [NV2A translation status](NV2A-STATUS.md). This document retains chronological implementation notes; earlier notes are superseded where they conflict with the current-status page.
+
 XboxRuntime now pins the upstream [sp00nznet/xboxrecomp](https://github.com/sp00nznet/xboxrecomp)
 source as a Git submodule at `third_party/xboxrecomp`. The pin is recorded in
 `.gitmodules` and the Git tree; CI checks it out recursively.
@@ -106,15 +108,12 @@ valid bit and channel ID, and returns the matching context word.
 
 `XboxNV2A_ResolveDMAHandle(channel, handle, output)` resolves the RAMHT context
 to a 16-byte-aligned RAMIN DMA object and decodes its class, target, engine,
-base and limit. The current mapper accepts the common DMA classes (read, write,
-read/write) and linear local-VRAM target only. It rejects unsupported targets,
-invalid classes, truncated RAMIN objects and VRAM ranges that exceed the 64 MiB
-aperture. The reported mapped span follows the upstream NV2A DMA helper's
-`limit` contract.
-
-This is the object lookup/mapping layer only. It does not yet implement PCI/AGP
-DMA, page tables, DMA pusher GET/PUT processing, jump/call/return flow, or
-channel switching and puller scheduling.
+base and limit. It accepts the common read, write and read/write DMA classes
+and maps linear local VRAM, bounded PCI guest-physical RAM, and the Xbox linear
+AGP aperture (or a host-supplied AGP translator callback). The local tiled DMA
+target is deliberately rejected until its tile-region address mapping is
+implemented. GPU page-table/PTE translation is not implemented. The reported
+mapped span follows the upstream NV2A DMA helper's `limit` contract.
 
 
 ## NV4-style DMA pusher
@@ -123,17 +122,18 @@ channel switching and puller scheduling.
 resolves a readable DMA object through RAMHT and processes its NV4-style command
 stream. GET/PUT are byte offsets within that object. The implementation handles
 incrementing and non-incrementing method packets, legacy and NV1A jump commands,
-nested CALL/RETURN (up to 16 stack levels), and the reference-counter method. It validates
+single-level CALL/RETURN, and the reference-counter method. A second CALL
+before RETURN raises `CALL_SUBR_ACTIVE`. It validates
 all reads and control-flow targets against the mapped DMA span, bounds execution
 to one million command/data words, and performs a validation pass before GPU
 dispatch so malformed streams do not partially execute.
 
 The puller currently binds only the graphics engine. It does not enable the later-generation NOP method on NV2A. Object-bind method 0 and
 the RAMHT-handle method range 0x180..0x1fc are resolved through RAMHT; other
-unimplemented puller special methods, calls deeper than 16 levels, PCI/AGP DMA, DMA page
-translation, interrupts, scheduling/channel switching, and IB mode remain
-unsupported. This is a functional NV4-style software pusher path, not a full
-hardware PFIFO implementation.
+unimplemented puller special methods, local tiled DMA, GPU page-table
+translation, automatic FIFO scheduling, channel switching, and full PFIFO
+timing remain unsupported. DMA pusher error state and interrupt reporting are
+implemented, but complete hardware PFIFO behavior is not claimed.
 
 
 ## Additional Kelvin fixed-function state mappings
@@ -211,9 +211,9 @@ mode, `CACHE1_DMA_PUSH_ACCESS` is enabled, and the guest writes
 GET-to-PUT command stream, and advances `CACHE1_DMA_GET` only after successful
 validation and dispatch. PIO mode and disabled DMA push access are left alone.
 
-This connects the software pusher to the guest-visible PFIFO MMIO path. Ring
-wraparound, DMA fetch caching, push-buffer interrupts/error recovery, channel
-scheduling, and full PFIFO timing/flow semantics are still not implemented.
+This connects the software pusher to the guest-visible PFIFO MMIO path. Explicit JUMP-based wrap is supported within the mapped DMA object. Automatic
+ring management, DMA fetch caching, complete error recovery, channel
+scheduling, and full PFIFO timing/flow semantics remain unimplemented.
 
 
 ## Per-subchannel context-DMA bindings
@@ -318,7 +318,7 @@ does not upload mip levels into a D3D8 texture object or bind them to stages.
 `XboxNV2A_DecodeTextureMipChainFromDMA` now joins the context-DMA binding
 path to the texture decoder. It reads the selected DMA_A or DMA_B object bound
 to the current channel/subchannel, validates the texture offset against that
-object's mapped local-VRAM span, and decodes the mip chain without accepting
+object's checked mapped DMA span, and decodes the mip chain without accepting
 guest pointers. The smoke test binds a real RAMHT-resolved DMA_A object through
 the NV4 pusher, decodes a 2x2-to-1x1 swizzled chain from its VRAM span, and
 checks unbound-context and out-of-range failures. D3D8 texture allocation,
@@ -352,8 +352,10 @@ vertex indices by fetching each referenced element through the existing
 VERTEX_A/VERTEX_B DMA array path. It checks index count, output capacity, and
 that every fetched vertex has a consistent host stride/FVF. Tests cover
 reordered and repeated indices plus null-input and undersized-output rejection.
-This is the index-to-vertex expansion primitive; NV097 ARRAY_ELEMENT16/32
-packet accumulation and the indexed draw submission path are still pending.
+This section describes the standalone indexed-vertex expansion helper. The later
+`NV097 inline indexed drawing` section below documents the implemented
+ARRAY_ELEMENT16/32 accumulation and indexed draw submission path. Full indexed
+DMA execution and retail-title coverage remain separate validation work.
 
 
 ## NV097 inline indexed drawing
@@ -365,7 +367,7 @@ PGRAPH now collects ARRAY_ELEMENT16/32 indices per channel/subchannel during BEG
 
 The mip-chain VRAM decoder now accepts all four aligned NV097 context-DMA
 slots (DMA_A through DMA_D), rather than only DMA_A and DMA_B. It still
-requires a resolved local-VRAM object and validates the selected object's
+requires a resolved DMA object with a checked mapped span and validates the selected object's
 mapped range before reading. Smoke tests exercise slots A, B, C and D and
 reject an out-of-range context selector.
 
@@ -484,9 +486,17 @@ non-normal arrays) before the normal unpacker expands it to three floats.
 The NV2A HLSL smoke test exercises real microcode rather than only a terminated empty/NOP slot. It verifies an input-register MOV (v0 to oPos), a two-source input ADD (v5 + v5 to oPos), and a constant-register MOV (c[17] to oPos). It checks parsed input-register metadata and the expected emitted HLSL, then compiles each generated shader with the Direct3D HLSL compiler targeting shader model 5.0. This proves those three translation cases produce valid GPU shader bytecode; it does not claim complete instruction-set coverage or a physical-GPU draw test. Runtime vertex instructions remain translated to D3D11 HLSL and execute in the D3D11 shader pipeline; CPU-side work in the NV2A bridge is register/constant and vertex-attribute staging, not a CPU vertex-shader interpreter.
 
 
-## Bounded nested DMA CALL/RETURN
+## NV2A NV4-style DMA CALL/RETURN semantics
 
-The NV4-style DMA pusher now maintains a 16-entry return-address stack instead of a single saved return address. Nested helper routines unwind in LIFO order. The validation pass and dispatch pass use the same bounded stack logic, so excessive nesting is rejected before any PGRAPH methods are dispatched. The smoke test covers a two-level nested routine that binds three DMA contexts, the maximum supported depth of 16, rejection of depth 17 with the PFIFO CALL_ACTIVE error, invalid call targets, and RETURN without an active call. This remains a bounded software pusher; it does not add DMA ring wraparound, nested-depth beyond 16, PCI/AGP DMA or full PFIFO scheduling.
+The NV2A follows the NV1A+ NV4-style pusher model with a single active
+subroutine return slot, not a nested return stack. A CALL saves the current
+GET and marks the subroutine slot active; a second CALL before RETURN raises
+`CALL_SUBR_ACTIVE`. RETURN without an active CALL raises
+`RET_SUBR_INACTIVE`. The parser's validation pass and dispatch pass share these
+rules, so a nested CALL is rejected before any PGRAPH methods from that
+pushbuffer are dispatched. The smoke test covers a valid single CALL/RETURN,
+nested-CALL rejection and interrupt/error-state reporting, invalid CALL
+targets, and RETURN without an active CALL.
 
 
 ## Correct NV2A vertex microcode decoding
@@ -551,12 +561,11 @@ host pointer as a guest address. The DMA object's reported base is the offset
 within the bound window for PCI target objects; local-VRAM objects retain their
 VRAM-relative base.
 
-AGP-target DMA remains deliberately rejected: it requires NV2A GART/page-table
-translation and must not be treated as a flat PCI physical address. Vertex and
-texture fetches also remain local-VRAM-only until their readers are routed
-through the same DMA memory abstraction. The current change therefore adds a
-validated PCI pushbuffer path, not general-purpose PCI/AGP DMA or complete
-Xbox guest-memory integration.
+AGP-target DMA is resolved through the bounded Xbox linear AGP aperture alias
+or the host-supplied AGP translator callback; it is not treated as an arbitrary
+host pointer. Vertex, texture, mip-chain and palette readers use the shared
+checked DMA span resolver for local VRAM, PCI guest RAM and AGP mappings. The
+local tiled target and GPU page-table translation remain unsupported.
 
 
 ## DMA target, engine, and translation boundary
@@ -568,24 +577,19 @@ with another engine is rejected instead of being decoded as a PGRAPH DMA
 object. Read-only, write-only, and read/write classes remain distinct; data
 fetch paths separately require read permission.
 
-The supported address path is currently:
+The supported address paths are:
 
 - RAMHT handle -> 16-byte-aligned RAMIN instance -> DMA descriptor.
-- PGRAPH engine + linear local-VRAM target -> bounded 64 MiB VRAM span.
-- DMA-relative byte offset -> checked local VRAM byte address.
+- PGRAPH engine + local target -> bounded 64 MiB VRAM span.
+- PGRAPH engine + PCI target -> bounded borrowed guest-physical RAM window.
+- PGRAPH engine + AGP target -> bounded linear Xbox AGP alias or host translator callback.
+- DMA-relative byte offset -> checked host span; never an unchecked guest pointer.
 
-PCI/AGP targets are deliberately rejected. This repository does not yet expose
-a guest system-memory backing store or a safe guest-physical-address mapping
-contract for the NV2A bridge. Likewise, GPU page-table/PTE formats, page
-permissions, fault reporting, and TLB fill/invalidate behavior are not
-implemented. Treating a PCI/AGP address as a VRAM offset, or inventing a
-page-table format, would silently corrupt memory; these paths must remain
-fail-closed until the guest memory subsystem and hardware-accurate translation
-rules are integrated.
-
-The new smoke coverage checks rejection of a non-PGRAPH RAMHT engine while
-preserving the valid PGRAPH path. This is validation hardening, not a claim
-that PCI/AGP DMA or GPU virtual memory is complete.
+The local tiled target and GPU page-table/PTE translation remain fail-closed.
+The bridge validates the RAMHT engine, DMA class and permissions, instance
+alignment, base/limit range and complete requested span. Tests cover PCI and
+AGP-backed pushbuffers and resources, remapping/invalidation, short translator
+spans, and rejection of unsupported targets.
 
 ## NV4-style DMA pusher
 
@@ -593,17 +597,18 @@ that PCI/AGP DMA or GPU virtual memory is complete.
 resolves a readable DMA object through RAMHT and processes its NV4-style command
 stream. GET/PUT are byte offsets within that object. The implementation handles
 incrementing and non-incrementing method packets, legacy and NV1A jump commands,
-nested CALL/RETURN (up to 16 stack levels), and the reference-counter method. It validates
+single-level CALL/RETURN, and the reference-counter method. A second CALL
+before RETURN raises `CALL_SUBR_ACTIVE`. It validates
 all reads and control-flow targets against the mapped DMA span, bounds execution
 to one million command/data words, and performs a validation pass before GPU
 dispatch so malformed streams do not partially execute.
 
 The puller currently binds only the graphics engine. It does not enable the later-generation NOP method on NV2A. Object-bind method 0 and
 the RAMHT-handle method range 0x180..0x1fc are resolved through RAMHT; other
-unimplemented puller special methods, calls deeper than 16 levels, PCI/AGP DMA, DMA page
-translation, interrupts, scheduling/channel switching, and IB mode remain
-unsupported. This is a functional NV4-style software pusher path, not a full
-hardware PFIFO implementation.
+unimplemented puller special methods, local tiled DMA, GPU page-table
+translation, automatic FIFO scheduling, channel switching, and full PFIFO
+timing remain unsupported. DMA pusher error state and interrupt reporting are
+implemented, but complete hardware PFIFO behavior is not claimed.
 
 
 ## Additional Kelvin fixed-function state mappings
@@ -681,9 +686,9 @@ mode, `CACHE1_DMA_PUSH_ACCESS` is enabled, and the guest writes
 GET-to-PUT command stream, and advances `CACHE1_DMA_GET` only after successful
 validation and dispatch. PIO mode and disabled DMA push access are left alone.
 
-This connects the software pusher to the guest-visible PFIFO MMIO path. Ring
-wraparound, DMA fetch caching, push-buffer interrupts/error recovery, channel
-scheduling, and full PFIFO timing/flow semantics are still not implemented.
+This connects the software pusher to the guest-visible PFIFO MMIO path. Explicit JUMP-based wrap is supported within the mapped DMA object. Automatic
+ring management, DMA fetch caching, complete error recovery, channel
+scheduling, and full PFIFO timing/flow semantics remain unimplemented.
 
 
 ## Per-subchannel context-DMA bindings
@@ -788,7 +793,7 @@ does not upload mip levels into a D3D8 texture object or bind them to stages.
 `XboxNV2A_DecodeTextureMipChainFromDMA` now joins the context-DMA binding
 path to the texture decoder. It reads the selected DMA_A or DMA_B object bound
 to the current channel/subchannel, validates the texture offset against that
-object's mapped local-VRAM span, and decodes the mip chain without accepting
+object's checked mapped DMA span, and decodes the mip chain without accepting
 guest pointers. The smoke test binds a real RAMHT-resolved DMA_A object through
 the NV4 pusher, decodes a 2x2-to-1x1 swizzled chain from its VRAM span, and
 checks unbound-context and out-of-range failures. D3D8 texture allocation,
@@ -835,7 +840,7 @@ PGRAPH now collects ARRAY_ELEMENT16/32 indices per channel/subchannel during BEG
 
 The mip-chain VRAM decoder now accepts all four aligned NV097 context-DMA
 slots (DMA_A through DMA_D), rather than only DMA_A and DMA_B. It still
-requires a resolved local-VRAM object and validates the selected object's
+requires a resolved DMA object with a checked mapped span and validates the selected object's
 mapped range before reading. Smoke tests exercise slots A, B, C and D and
 reject an out-of-range context selector.
 
@@ -954,11 +959,16 @@ non-normal arrays) before the normal unpacker expands it to three floats.
 The NV2A HLSL smoke test exercises real microcode rather than only a terminated empty/NOP slot. It verifies an input-register MOV (v0 to oPos), a two-source input ADD (v5 + v5 to oPos), and a constant-register MOV (c[17] to oPos). It checks parsed input-register metadata and the expected emitted HLSL, then compiles each generated shader with the Direct3D HLSL compiler targeting shader model 5.0. This proves those three translation cases produce valid GPU shader bytecode; it does not claim complete instruction-set coverage or a physical-GPU draw test. Runtime vertex instructions remain translated to D3D11 HLSL and execute in the D3D11 shader pipeline; CPU-side work in the NV2A bridge is register/constant and vertex-attribute staging, not a CPU vertex-shader interpreter.
 
 
-## Bounded nested DMA CALL/RETURN
+## NV2A NV4-style DMA CALL/RETURN semantics
 
-The NV4-style DMA pusher now maintains a 16-entry return-address stack instead of a single saved return address. Nested helper routines unwind in LIFO order. The validation pass and dispatch pass use the same bounded stack logic, so excessive nesting is rejected before any PGRAPH methods are dispatched. The smoke test covers a two-level nested routine that binds three DMA contexts, the maximum supported depth of 16, rejection of depth 17 with the PFIFO CALL_ACTIVE error, invalid call targets, and RETURN without an active call. This remains a bounded software pusher. Explicit JUMP-based circular GET/PUT
-wrap is supported; nested depth beyond 16, PCI/AGP DMA, page translation,
-interrupt-driven scheduling, channel switching and IB mode remain unsupported.
+The NV2A pusher has one active subroutine return slot. A second CALL before
+RETURN raises `CALL_SUBR_ACTIVE`; RETURN without an active CALL raises
+`RET_SUBR_INACTIVE`. The parser validates the complete stream before
+dispatch, so nested CALLs are rejected before any PGRAPH methods from the
+stream are applied. Explicit JUMP-based circular GET/PUT wrap is supported
+within the mapped DMA object. Local tiled DMA, GPU page-table translation,
+automatic channel scheduling/switching and complete PFIFO timing remain
+unsupported. PCI and AGP DMA use bounded guest-memory mappings.
 
 
 ## Correct NV2A vertex microcode decoding
@@ -1013,12 +1023,11 @@ a context-DMA bind, and verifies the final GET/PUT relationship and binding.
 
 ## DMA object validation regression coverage
 
-The RAMHT/DMA smoke test also exercises fail-closed object validation: it
-rejects a non-local target (including PCI/AGP-style target selection), an
-unsupported DMA class, and a base/limit span that crosses the 64 MiB local
-VRAM aperture. It then restores the valid object and verifies resolution
-continues to succeed. This validates rejection behavior; it does not implement
-PCI/AGP bus mastering, system-memory DMA, or GPU page-table translation.
+The RAMHT/DMA smoke test exercises fail-closed object validation: it rejects
+the local tiled target, unsupported target encodings, unsupported DMA classes,
+and local-VRAM spans that cross the 64 MiB aperture. Separate tests verify
+bounded PCI and AGP mappings, including resource fetches and translator-span
+validation. GPU page-table/PTE translation remains unimplemented.
 
 ## DMA read-permission enforcement
 

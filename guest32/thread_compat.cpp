@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <intrin.h>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 constexpr ULONG kMinimumXboxKernelStack = 0x3000u;
@@ -16,6 +19,8 @@ struct GuestThreadContext {
     XboxGuestKThread thread{};
     void* tlsAllocation = nullptr;
     void* tlsData = nullptr;
+    void* crtTlsAllocation = nullptr;
+    DWORD crtTlsIndex = TLS_OUT_OF_INDEXES;
     HANDLE nativeHandle = nullptr;
     DWORD threadId = 0;
     XboxGuestStartRoutine startRoutine = nullptr;
@@ -25,6 +30,8 @@ struct GuestThreadContext {
     ~GuestThreadContext() {
         if (tlsAllocation)
             HeapFree(GetProcessHeap(), 0, tlsAllocation);
+        if (crtTlsAllocation)
+            HeapFree(GetProcessHeap(), 0, crtTlsAllocation);
     }
 };
 
@@ -36,6 +43,9 @@ thread_local XboxGuestKThread g_defaultThread{};
 thread_local XboxGuestKThread* g_currentThread = nullptr;
 std::mutex g_threadMutex;
 std::unordered_map<XboxGuestKThread*, std::shared_ptr<GuestThreadContext>> g_guestThreads;
+std::mutex g_guestTlsMutex;
+DWORD g_guestTlsIndex = TLS_OUT_OF_INDEXES;
+std::vector<std::uint8_t> g_guestTlsTemplate;
 
 void InitializeGuestKThread(XboxGuestKThread* thread, void* tlsData) {
     std::memset(thread, 0, sizeof(*thread));
@@ -67,27 +77,106 @@ XboxGuestKThread* CurrentGuestKThread() {
     return g_currentThread;
 }
 
+DWORD RunGuestSystemRoutine(GuestThreadContext* context) {
+    std::uint32_t tlsDirectory = 0, tlsIndex = 0xFFFFFFFFu;
+    std::uint32_t patchedTlsAccesses = 0;
+    XboxKernelGetTlsRuntimeDiagnostic(
+        &tlsDirectory, &tlsIndex, &patchedTlsAccesses);
+    const std::uintptr_t tlsArrayAddress =
+        static_cast<std::uintptr_t>(__readfsdword(0x2Cu));
+    const std::uintptr_t tlsSlotAddress = tlsArrayAddress +
+        static_cast<std::uintptr_t>(tlsIndex) * sizeof(std::uint32_t);
+    std::uint32_t tlsSlotValue = 0;
+    SIZE_T tlsSlotRead = 0;
+    const BOOL tlsSlotReadable = tlsIndex != 0xFFFFFFFFu && tlsArrayAddress &&
+        ReadProcessMemory(GetCurrentProcess(),
+            reinterpret_cast<const void*>(tlsSlotAddress),
+            &tlsSlotValue, sizeof(tlsSlotValue), &tlsSlotRead);
+    char tlsDiagnostic[256]{};
+    sprintf_s(tlsDiagnostic, sizeof(tlsDiagnostic),
+        "[XboxRuntime TLS] thread=%lu directory=0x%08X index=%u(0x%08X) "
+        "FS:2C=%p slot=%p slotReadable=%u slotValue=%p patchedAccesses=%u "
+        "KTHREAD.TlsData=%p\\n",
+        GetCurrentThreadId(), tlsDirectory, tlsIndex, tlsIndex,
+        reinterpret_cast<void*>(tlsArrayAddress),
+        reinterpret_cast<void*>(tlsSlotAddress),
+        tlsSlotReadable && tlsSlotRead == sizeof(tlsSlotValue) ? 1u : 0u,
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(tlsSlotValue)),
+        patchedTlsAccesses, context->tlsData);
+    std::fprintf(stderr, "%s", tlsDiagnostic);
+    __try {
+        if (context->systemRoutine)
+            context->systemRoutine(context->startRoutine, context->startContext);
+        else if (context->startRoutine)
+            context->startRoutine(context->startContext);
+        return ERROR_SUCCESS;
+    } __except(XboxKernelHandleGuestException(GetExceptionInformation())) {
+        // Title-created threads run outside XboxKernelStartXbe's SEH frame.
+        // Capture the fault and wake the lifecycle thread for diagnostics.
+        const DWORD exitCode = GetExceptionCode();
+        XboxKernelSignalGuestExit();
+        return exitCode;
+    }
+}
+
 DWORD WINAPI GuestSystemThreadStart(void* parameter) {
     std::unique_ptr<GuestThreadStartPayload> payload(
         static_cast<GuestThreadStartPayload*>(parameter));
     const std::shared_ptr<GuestThreadContext> context = payload->context;
 
+    // TlsAlloc reserves a process-wide index, but each native title thread
+    // needs its own copy of the XBE static TLS template.
+    {
+        std::lock_guard<std::mutex> lock(g_guestTlsMutex);
+        if (g_guestTlsIndex != TLS_OUT_OF_INDEXES) {
+            context->crtTlsIndex = g_guestTlsIndex;
+            const SIZE_T bytes = g_guestTlsTemplate.size();
+            context->crtTlsAllocation = HeapAlloc(
+                GetProcessHeap(), HEAP_ZERO_MEMORY, bytes ? bytes : 1u);
+            if (context->crtTlsAllocation && bytes)
+                std::memcpy(context->crtTlsAllocation,
+                            g_guestTlsTemplate.data(), bytes);
+        }
+    }
+    if (context->crtTlsIndex != TLS_OUT_OF_INDEXES &&
+        (!context->crtTlsAllocation ||
+         !TlsSetValue(context->crtTlsIndex, context->crtTlsAllocation))) {
+        XboxKernelSignalGuestExit();
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     InitializeGuestKThread(&context->thread, context->tlsData);
     g_currentThread = &context->thread;
 
-    if (context->systemRoutine)
-        context->systemRoutine(context->startRoutine, context->startContext);
-    else if (context->startRoutine)
-        context->startRoutine(context->startContext);
-
+    const DWORD exitCode = RunGuestSystemRoutine(context.get());
+    if (context->crtTlsIndex != TLS_OUT_OF_INDEXES)
+        TlsSetValue(context->crtTlsIndex, nullptr);
     g_currentThread = nullptr;
-    return 0;
+    return exitCode;
 }
 
 VOID NTAPI DefaultSystemRoutine(XboxGuestStartRoutine startRoutine, PVOID startContext) {
     if (startRoutine)
         startRoutine(startContext);
 }
+}
+
+bool XboxKernelSetGuestTlsTemplate(DWORD tlsIndex, const void* data, SIZE_T size) {
+    if (tlsIndex == TLS_OUT_OF_INDEXES || (size && !data)) return false;
+    try {
+        std::vector<std::uint8_t> copy(size);
+        if (size) std::memcpy(copy.data(), data, size);
+        std::lock_guard<std::mutex> lock(g_guestTlsMutex);
+        g_guestTlsIndex = tlsIndex;
+        g_guestTlsTemplate.swap(copy);
+        return true;
+    } catch (...) { return false; }
+}
+
+void XboxKernelClearGuestTlsTemplate(DWORD tlsIndex) {
+    std::lock_guard<std::mutex> lock(g_guestTlsMutex);
+    if (g_guestTlsIndex != tlsIndex) return;
+    g_guestTlsIndex = TLS_OUT_OF_INDEXES;
+    g_guestTlsTemplate.clear();
 }
 
 extern "C" XboxGuestKThread* NTAPI K_KeGetCurrentThread() {

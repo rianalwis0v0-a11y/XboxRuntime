@@ -855,10 +855,19 @@ extern "C" int __cdecl XboxKernelWaitForGuestExit(
     message.imageBase = timeoutMilliseconds;
     XboxGuestExitReply reply{};
     if (!WriteExact(context.pipe, &message, sizeof(message)) ||
-        !ReadExact(context.pipe, &reply, sizeof(reply)) ||
-        reply.magic != XBOX_GUEST_PROTOCOL_MAGIC ||
-        reply.command != XboxGuestWaitForExit)
+        !ReadExact(context.pipe, &reply, sizeof(reply))) {
+        /* Preserve the child-process exit code when the guest process dies
+         * before it can send the structured exit reply. This distinguishes
+         * an early guest crash from a title that is still running. */
+        DWORD processExitCode = STILL_ACTIVE;
+        if (context.process.hProcess &&
+            GetExitCodeProcess(context.process.hProcess, &processExitCode))
+            *exitCode = processExitCode;
         return ERROR_BROKEN_PIPE;
+    }
+    if (reply.magic != XBOX_GUEST_PROTOCOL_MAGIC ||
+        reply.command != XboxGuestWaitForExit)
+        return ERROR_INVALID_DATA;
     if (reply.status != ERROR_SUCCESS) return static_cast<int>(reply.status);
     *exitCode = reply.exitCode;
     *tlsIndexCleared = reply.tlsIndexCleared;

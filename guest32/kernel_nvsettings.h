@@ -39,6 +39,9 @@ static_assert(offsetof(XboxRefurbInfo32, firstSetTime) == 8, "XBOX_REFURB_INFO.F
 
 extern "C" XboxNvStatus __stdcall K_ExReadWriteRefurbInfo(
     XboxRefurbInfo32* refurbInfo, std::uint32_t valueLength, std::uint8_t doWrite);
+extern "C" void __stdcall K_AvSendTVEncoderOption(
+    void* registerBase, std::uint32_t option, std::uint32_t param,
+    std::uint32_t* result);
 extern "C" std::uint32_t __stdcall K_AvSetDisplayMode(
     void* registerBase, std::uint32_t step, std::uint32_t displayMode,
     std::uint32_t sourceColorFormat, std::uint32_t pitch, std::uint32_t frameBuffer);

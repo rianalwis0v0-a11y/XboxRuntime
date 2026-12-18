@@ -9,6 +9,22 @@ on:
       - "boot/**"
       - "main/**"
       - "modules/**"
+      - "tests/**"
+      - "docs/NV2A-**"
+      - "guest32/**"
+      - "cmake/**"
+      - "third_party/**"
+      - ".github/workflows/runtime-package.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "CMakeLists.txt"
+      - "README.md"
+      - "boot/**"
+      - "main/**"
+      - "modules/**"
+      - "tests/**"
+      - "docs/NV2A-**"
       - "guest32/**"
       - "cmake/**"
       - "third_party/**"
@@ -26,14 +42,19 @@ jobs:
         with:
           submodules: recursive
 
-      # Build NV2A and the kernel backend separately: the pinned xboxrecomp
-      # dependency defines its own target named xbox_kernel.
-      - name: Configure NV2A provider
-        run: cmake -S modules/nv2a -B build-nv2a -A x64
+      # Build the complete NV2A project so its smoke-test executables are
+      # compiled as well as the provider DLL.
+      - name: Configure NV2A provider and tests
+        run: cmake -S modules/nv2a -B build-nv2a -A x64 -DBUILD_TESTING=ON
 
-      - name: Build NV2A provider
-        run: cmake --build build-nv2a --config Release --target nv2a --parallel 2
+      - name: Build NV2A provider and tests
+        run: cmake --build build-nv2a --config Release --parallel 2
 
+      - name: Run NV2A translation regression tests
+        run: ctest --test-dir build-nv2a -C Release --output-on-failure
+
+      # Build the kernel backend separately: xboxrecomp also defines a
+      # target named xbox_kernel.
       - name: Configure x64 kernel backend
         run: cmake -S modules/xbox_kernel -B build-kernel -A x64
 
