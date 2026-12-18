@@ -683,7 +683,7 @@ int main() {
     const uint32_t ramhtEntry[2] = {
         dmaHandle, 0x80000000u | (channel << 24) | (1u << 16) | 0x10u
     };
-    const uint32_t dmaObject[3] = { 0x00000002u, 0x00000FFFu, 0x00001000u };
+    const uint32_t dmaObject[3] = { 0x00000002u, 0x00001000u, 0x00001000u };
     uint32_t ramhtContext = 0;
     DmaInfo dmaInfo{};
     if (write(0x2210u, 0u, 4u) != 0 ||
@@ -713,7 +713,7 @@ int main() {
         };
         std::memcpy(guestPhysical.data(), pciStream, sizeof(pciStream));
         const uint32_t pciDmaObject[3] = {
-            0x00020002u, 0x00000FFFu, pciPhysicalBase
+            0x00020002u, 0x00001000u, pciPhysicalBase
         };
         DmaInfo pciInfo{};
         uint32_t pciGet = 0, pciMethods = 0;
@@ -754,7 +754,7 @@ int main() {
         0x00000002u, 0x00002000u, 0x03FFF000u
     };
     const uint32_t dmaLastByteValid[3] = {
-        0x00000002u, 0x00000FFFu, 0x03FFF000u
+        0x00000002u, 0x00001000u, 0x03FFF000u
     };
     if (writeRamin(0x100u, dmaUnavailablePci, sizeof(dmaUnavailablePci)) != 0 ||
         resolveDma(channel, dmaHandle, &dmaInfo) == 0 ||
