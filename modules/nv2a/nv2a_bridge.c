@@ -2233,9 +2233,10 @@ static int resolve_dma_instance(uint32_t instance, uint32_t handle,
     const uint32_t address = (frame & 0xFFFFF000u) | (flags & 0xFFF00000u);
     const uint32_t base = address & 0x07FFFFFFu;
 
-    /* The object also carries page-table, page-entry, access and mapping-
-     * coherency controls. This bridge has no NV2A PTE walker yet, so do not
-     * silently treat any of those modes as a linear byte span. */
+    /* Bits 12 and 13 select paged and page-entry-linear DMA modes; bits
+     * 14-15 are the DMA access field. Until the legacy PTE walk and effective
+     * permission checks are implemented, reject all of these modes rather
+     * than treating them as a linear byte span. */
     if (flags & XBOX_NV2A_DMA_UNSUPPORTED_FLAGS)
         return 6;
 
