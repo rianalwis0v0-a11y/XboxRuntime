@@ -37,8 +37,8 @@ namespace XboxRuntime
         { L"input.dll" },
         { L"insignia_dns.dll" },
         { L"xbox_kernel.dll" },
-        { L"xbe_loader.dll" },
-        { L"static_recomp.dll" }
+        { L"static_recomp.dll" },
+        { L"xbe_loader.dll" }
     };
 
     static std::wstring systemDirectory;
