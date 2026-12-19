@@ -89,8 +89,19 @@ extern "C" int __cdecl StaticRecompLoadTitle(
     std::uint8_t* xboxMemory, std::uint32_t xboxMemorySize,
     const std::uint8_t expectedXbeSha256[32]) {
     if (!modulePath || !*modulePath || !image || !xboxMemory ||
-        !xboxMemorySize || !expectedXbeSha256 || IsZeroHash(expectedXbeSha256))
+        !xboxMemorySize || !expectedXbeSha256 || IsZeroHash(expectedXbeSha256) ||
+        !image->imageSize)
         return ERROR_INVALID_PARAMETER;
+
+    // The supplied buffer is a contiguous view beginning at image->baseAddress.
+    // Reject malformed 32-bit ranges before doing pointer arithmetic, and only
+    // accept an entry point inside the loaded image (never an arbitrary host VA).
+    const std::uint64_t imageEnd =
+        static_cast<std::uint64_t>(image->baseAddress) + image->imageSize;
+    if (imageEnd > (static_cast<std::uint64_t>(UINT32_MAX) + 1u) ||
+        image->entryPoint < image->baseAddress ||
+        static_cast<std::uint64_t>(image->entryPoint) >= imageEnd)
+        return ERROR_BAD_EXE_FORMAT;
 
     std::lock_guard<std::mutex> guard(g_lock);
     if (!g_started) return ERROR_INVALID_STATE;
