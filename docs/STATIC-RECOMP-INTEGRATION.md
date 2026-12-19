@@ -91,3 +91,21 @@ The upstream runtime's generated register model is also not a conventional nativ
 3. Replace the standalone template's `main()` ownership with the XboxRuntime plugin lifecycle. Reuse or deliberately adapt the upstream kernel/memory/D3D/audio/input libraries; avoid linking a second runtime copy that duplicates global state or device ownership.
 4. Before enabling execution, resolve the memory-layout mismatch: XboxRuntime's current guest backend uses a shared contiguous image range, while upstream recompiled code may require low-memory/TIB mappings, mirror aliases, kernel-data pages, and exact-address mapping. A bounded pointer callback alone is insufficient for generated code that directly dereferences absolute Xbox VAs.
 5. Add title-specific kernel import/data export resolution and x64-safe XNet/XSocket bridges. Only after those pieces are wired should the orchestrator select static recompilation for a title.
+
+
+## Hash-keyed AOT source-generation driver
+
+XboxRuntime now includes `tools/static_recomp/build.py`, which runs the pinned XboxRecomp analysis pipeline in isolated output directories keyed by the SHA-256 of the exact XBE file. It runs disassembly, function classification, ABI analysis, and split C translation; it then writes `static-recomp-manifest.json` containing the XBE hash, required upstream revision, and generated-file inventory.
+
+Example from the XboxRuntime repository root on Windows:
+
+```powershell
+py -3 tools/static_recomp/build.py "D:\Games\Title\default.xbe" `
+  --xboxrecomp third_party/xboxrecomp `
+  --output build/static-recomp `
+  --game-name "Title"
+```
+
+The driver requires the XboxRecomp submodule to be checked out at `343b6d8901723b37ce568b2418c5df4e1fe1d223` and its Python dependencies (including Capstone). Each XBE hash receives a separate workspace, preventing a same-named replacement XBE from reusing another image's analysis products. The driver deliberately records `generated-c-only-not-loadable`: successful translation is not evidence that every function lifted correctly or that the title can execute. Inspect the recompiler's summary for failed translations, unresolved stubs, and unimplemented instructions.
+
+This driver does **not** compile a DLL, create the runtime adapter, or launch the game. Those remain blocked on upstream runtime ownership and Xbox virtual memory/kernel bridge integration described above.
