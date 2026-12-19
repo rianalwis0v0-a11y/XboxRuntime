@@ -113,7 +113,6 @@ def main() -> int:
         "--disasm-dir", str(disasm_dir),
         "--func-id-dir", str(func_id_dir),
         "--abi-dir", str(abi_dir),
-        "--header",
     ]
     if args.game_name:
         command += ["--game-name", args.game_name]
