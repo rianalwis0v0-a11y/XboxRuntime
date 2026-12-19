@@ -63,3 +63,12 @@ A native module is still a runtime-loaded artifact, not a standalone game execut
 The current DNS module binds UDP and TCP port 53 and fetches the Insignia zone list. The x86 guest networking layer already has an optional Insignia DNS query path: it reads XBOX_RUNTIME_INSIGNIA_DNS_IPV4 and sends A-record queries to that configured resolver, then falls back to the operating-system resolver. XNetDnsLookup reaches that path through XboxNetResolveIPv4.
 
 However, the host orchestrator does not currently configure XBOX_RUNTIME_INSIGNIA_DNS_IPV4, and the DNS module exposes only ModuleStart/ModuleStop. A successful port-53 bind therefore does not prove that guest XNet lookups are using the runtime's Insignia zones. The static-recomp host bridge must not copy this implicit dependency; the runtime needs an explicit resolver endpoint/configuration contract and an integration test that resolves a known Insignia zone through the active DNS server.
+
+
+## Implemented host-side milestone (not a complete execution mode)
+
+The branch now contains a new `static_recomp.dll` host module and a versioned title-module ABI in `modules/static_recomp/`. The host module can load a title-specific native DLL into the same process, validate the exported ABI version and exact 32-byte XBE SHA-256 supplied by the caller, pass the mapped Xbox image and host callbacks to the title module, invoke its entry point, and keep the DLL loaded until explicit shutdown. Its CMake target is included in the root build and the main orchestrator loads the provider without changing the guest XBE loader registration.
+
+This is only the host-side module contract and loader primitive. It does **not** yet generate a title DLL from an XBE, compute the XBE hash, create/map the complete Xbox address space, resolve Xbox kernel imports, call this loader from the dashboard launch path, or provide a static-recomp mode selector. The existing guest mode remains the only wired launch path. The host module has not yet been compiled or tested in this environment; a Windows/MSVC build and loader tests are still required before this milestone can be considered validated.
+
+The title-module ABI deliberately requires the generated module to implement `XboxRecompGetTitleApiV1`. The AOT integration work must generate a shim implementing that export; upstream XboxRecomp output does not provide it automatically.
